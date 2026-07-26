@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.67.0",
+    "@volcengine/tos-sdk": "^2.9.1",
     "dotenv": "^16.4.7",
     "openai": "^4.104.0"
   },
