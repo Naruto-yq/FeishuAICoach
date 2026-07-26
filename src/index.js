@@ -1,5 +1,7 @@
 import * as Lark from '@larksuiteoapi/node-sdk';
+import axios from 'axios';
 import dotenv from 'dotenv';
+import FormData from 'form-data';
 import OpenAI from 'openai';
 import { TosClient, TosClientError, TosServerError } from '@volcengine/tos-sdk';
 import { spawn } from 'node:child_process';
@@ -73,9 +75,18 @@ const {
   RAW_MATERIAL_GIT_PULL_REBASE = 'true',
   RAW_MATERIAL_GIT_PUSH = 'true',
   RAW_MATERIAL_MAX_FILE_BYTES = '100000000',
+  FEISHU_OPEN_BASE_URL = 'https://open.feishu.cn',
+  FEISHU_MINUTES_USER_ACCESS_TOKEN,
+  FEISHU_MINUTES_REFRESH_TOKEN,
+  FEISHU_MINUTES_DRIVE_FOLDER_TOKEN = '',
+  FEISHU_MINUTES_DRIVE_PARENT_TYPE = 'explorer',
+  FEISHU_MINUTES_POLL_INTERVAL_MS = '15000',
+  FEISHU_MINUTES_POLL_TIMEOUT_MS = '7200000',
+  FEISHU_MINUTES_UPLOAD_MAX_BYTES = String(6 * 1024 * 1024 * 1024),
 } = process.env;
 
 const OPENAI_UPLOAD_LIMIT_BYTES = 25 * 1024 * 1024;
+const FEISHU_DRIVE_SINGLE_UPLOAD_LIMIT_BYTES = 20 * 1024 * 1024;
 const TRANSCRIBE_PROMPT =
   '请转写为简体中文逐字稿，尽量保留口语表达、停顿语气和自然标点。';
 const LOCAL_MEDIA_EXTENSIONS = new Set([
@@ -116,6 +127,7 @@ const seenMessageIds = new Set();
 const senderNameCache = new Map();
 const senderNameAliases = parseSenderNameAliases(FEISHU_SENDER_NAME_ALIASES);
 let volcengineTosClient = null;
+let feishuMinutesTokenCache = null;
 
 function parseJson(raw, fallback = {}) {
   if (!raw) return fallback;
@@ -533,6 +545,478 @@ async function transcribeAudioOpenAI(filePath) {
     text: transcript.text || '',
     outputDir: null,
     rawJsonPath: null,
+  };
+}
+
+function isFeishuMinutesProvider() {
+  return ['feishu_minutes', 'lark_minutes', 'feishu_miaoj', 'feishu'].includes(TRANSCRIBE_PROVIDER);
+}
+
+function feishuOpenApiUrl(apiPath) {
+  return `${String(FEISHU_OPEN_BASE_URL || 'https://open.feishu.cn').replace(/\/+$/, '')}${apiPath}`;
+}
+
+function requireFeishuMinutesConfig() {
+  const missing = [];
+  if (!FEISHU_APP_ID) missing.push('FEISHU_APP_ID');
+  if (!FEISHU_APP_SECRET) missing.push('FEISHU_APP_SECRET');
+  if (!FEISHU_MINUTES_USER_ACCESS_TOKEN && !FEISHU_MINUTES_REFRESH_TOKEN) {
+    missing.push('FEISHU_MINUTES_REFRESH_TOKEN');
+  }
+  if (missing.length > 0) {
+    throw new Error(`FEISHU_MINUTES_CONFIG_MISSING:${missing.join(',')}`);
+  }
+}
+
+async function upsertEnvValue(key, value) {
+  if (!value) return;
+  process.env[key] = value;
+  const envPath = path.join(rootDir, '.env');
+
+  try {
+    const raw = await readFile(envPath, 'utf8');
+    const lines = raw.split(/\n/);
+    let found = false;
+    const nextLines = lines.map((line) => {
+      if (line.startsWith(`${key}=`)) {
+        found = true;
+        return `${key}=${value}`;
+      }
+      return line;
+    });
+    if (!found) {
+      if (nextLines.at(-1) !== '') nextLines.push('');
+      nextLines.push(`${key}=${value}`);
+    }
+    await writeFile(envPath, nextLines.join('\n'), 'utf8');
+  } catch (error) {
+    console.warn(`更新 .env 里的 ${key} 失败，请手动保存新的授权信息。`, error?.message || error);
+  }
+}
+
+async function postFeishuOAuthForm(apiPath, values) {
+  const resp = await fetch(feishuOpenApiUrl(apiPath), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(values),
+  });
+  const text = await resp.text();
+  const json = parseJson(text, null);
+
+  if (!resp.ok || !json || json.error || (Number(json.code || 0) !== 0 && !json.access_token)) {
+    throw new Error(`飞书用户授权刷新失败：HTTP ${resp.status} ${text.slice(0, 500)}`);
+  }
+
+  return json;
+}
+
+async function refreshFeishuMinutesUserToken() {
+  const refreshToken = feishuMinutesTokenCache?.refreshToken || FEISHU_MINUTES_REFRESH_TOKEN;
+  if (!refreshToken) {
+    if (FEISHU_MINUTES_USER_ACCESS_TOKEN) {
+      feishuMinutesTokenCache = {
+        accessToken: FEISHU_MINUTES_USER_ACCESS_TOKEN,
+        refreshToken: '',
+        expiresAt: 0,
+      };
+      return feishuMinutesTokenCache.accessToken;
+    }
+    throw new Error('FEISHU_MINUTES_CONFIG_MISSING:FEISHU_MINUTES_REFRESH_TOKEN');
+  }
+
+  const json = await postFeishuOAuthForm('/open-apis/authen/v2/oauth/token', {
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+    client_id: FEISHU_APP_ID,
+    client_secret: FEISHU_APP_SECRET,
+  });
+
+  const accessToken = json.access_token;
+  if (!accessToken) {
+    throw new Error(`飞书用户授权刷新成功但没有 access_token：${JSON.stringify(json)}`);
+  }
+
+  const nextRefreshToken = json.refresh_token || refreshToken;
+  const expiresIn = parseInteger(json.expires_in, 7200);
+  feishuMinutesTokenCache = {
+    accessToken,
+    refreshToken: nextRefreshToken,
+    expiresAt: Date.now() + Math.max(60, expiresIn - 300) * 1000,
+  };
+
+  if (nextRefreshToken && nextRefreshToken !== FEISHU_MINUTES_REFRESH_TOKEN) {
+    await upsertEnvValue('FEISHU_MINUTES_REFRESH_TOKEN', nextRefreshToken);
+  }
+
+  return accessToken;
+}
+
+async function getFeishuMinutesUserAccessToken() {
+  requireFeishuMinutesConfig();
+  if (feishuMinutesTokenCache?.accessToken) {
+    if (feishuMinutesTokenCache.expiresAt === 0 || Date.now() < feishuMinutesTokenCache.expiresAt) {
+      return feishuMinutesTokenCache.accessToken;
+    }
+  }
+  return refreshFeishuMinutesUserToken();
+}
+
+function feishuApiError(message, payload, status = 0) {
+  const error = new Error(message);
+  error.feishuCode = Number(payload?.code);
+  error.feishuPayload = payload;
+  error.httpStatus = status;
+  return error;
+}
+
+function isFeishuMinutesProcessingError(error) {
+  return Number(error?.feishuCode) === 2091003;
+}
+
+function unwrapFeishuApiResponse(json, label, status = 200) {
+  if (!json || typeof json !== 'object') {
+    throw feishuApiError(`${label} 返回不是 JSON。`, json, status);
+  }
+
+  const code = Number(json.code || 0);
+  if (code !== 0) {
+    throw feishuApiError(`${label} 失败：${code} ${json.msg || json.message || ''}`, json, status);
+  }
+
+  return json.data || {};
+}
+
+async function feishuJsonRequest(method, apiPath, body, token, label) {
+  const resp = await fetch(feishuOpenApiUrl(apiPath), {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await resp.text();
+  const json = parseJson(text, null);
+
+  if (!resp.ok) {
+    throw feishuApiError(`${label} 失败：HTTP ${resp.status} ${text.slice(0, 500)}`, json, resp.status);
+  }
+
+  return unwrapFeishuApiResponse(json, label, resp.status);
+}
+
+async function feishuMultipartRequest(apiPath, form, token, label) {
+  try {
+    const resp = await axios.post(feishuOpenApiUrl(apiPath), form, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...form.getHeaders(),
+      },
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
+      validateStatus: () => true,
+    });
+    if (resp.status < 200 || resp.status >= 300) {
+      throw feishuApiError(`${label} 失败：HTTP ${resp.status} ${JSON.stringify(resp.data).slice(0, 500)}`, resp.data, resp.status);
+    }
+    return unwrapFeishuApiResponse(resp.data, label, resp.status);
+  } catch (error) {
+    if (error.feishuPayload) throw error;
+    throw new Error(`${label} 网络请求失败：${error.message || error}`);
+  }
+}
+
+function appendDriveUploadBaseFields(form, fileName, fileSize) {
+  form.append('file_name', fileName);
+  form.append('parent_type', FEISHU_MINUTES_DRIVE_PARENT_TYPE || 'explorer');
+  form.append('parent_node', FEISHU_MINUTES_DRIVE_FOLDER_TOKEN || '');
+  form.append('size', String(fileSize));
+}
+
+async function uploadFeishuDriveFileAll(filePath, fileName, fileSize, token) {
+  const form = new FormData();
+  appendDriveUploadBaseFields(form, fileName, fileSize);
+  form.append('file', createReadStream(filePath), {
+    filename: fileName,
+    contentType: contentTypeFor(filePath),
+    knownLength: fileSize,
+  });
+  const data = await feishuMultipartRequest('/open-apis/drive/v1/files/upload_all', form, token, '飞书云空间上传文件');
+  const fileToken = data.file_token;
+  if (!fileToken) {
+    throw new Error(`飞书云空间上传成功但没有返回 file_token：${JSON.stringify(data)}`);
+  }
+  return {
+    file_token: fileToken,
+    version: data.version || data.data_version || '',
+  };
+}
+
+function parseFeishuUploadSession(data) {
+  const uploadId = String(data.upload_id || '');
+  const blockSize = Number(data.block_size || 0);
+  const blockNum = Number(data.block_num || 0);
+  if (!uploadId || blockSize <= 0 || blockNum <= 0) {
+    throw new Error(`飞书云空间分片上传初始化返回异常：${JSON.stringify(data)}`);
+  }
+  return {
+    uploadId,
+    blockSize,
+    blockNum,
+  };
+}
+
+async function uploadFeishuDriveFileMultipart(filePath, fileName, fileSize, token) {
+  const prepareData = await feishuJsonRequest(
+    'POST',
+    '/open-apis/drive/v1/files/upload_prepare',
+    {
+      file_name: fileName,
+      parent_type: FEISHU_MINUTES_DRIVE_PARENT_TYPE || 'explorer',
+      parent_node: FEISHU_MINUTES_DRIVE_FOLDER_TOKEN || '',
+      size: fileSize,
+    },
+    token,
+    '飞书云空间分片上传初始化'
+  );
+  const session = parseFeishuUploadSession(prepareData);
+  console.log(`飞书云空间分片上传：${session.blockNum} 片，每片 ${session.blockSize} bytes`);
+
+  for (let seq = 0; seq < session.blockNum; seq += 1) {
+    const offset = seq * session.blockSize;
+    const partSize = Math.min(session.blockSize, fileSize - offset);
+    const form = new FormData();
+    form.append('upload_id', session.uploadId);
+    form.append('seq', String(seq));
+    form.append('size', String(partSize));
+    form.append('file', createReadStream(filePath, { start: offset, end: offset + partSize - 1 }), {
+      filename: fileName,
+      contentType: contentTypeFor(filePath),
+      knownLength: partSize,
+    });
+    await feishuMultipartRequest('/open-apis/drive/v1/files/upload_part', form, token, `飞书云空间上传分片 ${seq + 1}/${session.blockNum}`);
+    console.log(`飞书云空间上传分片完成：${seq + 1}/${session.blockNum}`);
+  }
+
+  const finishData = await feishuJsonRequest(
+    'POST',
+    '/open-apis/drive/v1/files/upload_finish',
+    {
+      upload_id: session.uploadId,
+      block_num: session.blockNum,
+    },
+    token,
+    '飞书云空间分片上传完成'
+  );
+  const fileToken = finishData.file_token;
+  if (!fileToken) {
+    throw new Error(`飞书云空间分片上传完成但没有返回 file_token：${JSON.stringify(finishData)}`);
+  }
+  return {
+    file_token: fileToken,
+    version: finishData.version || finishData.data_version || '',
+  };
+}
+
+async function uploadFeishuDriveFile(filePath, token) {
+  const fileName = path.basename(filePath);
+  const fileStat = await stat(filePath);
+  const maxBytes = parseInteger(FEISHU_MINUTES_UPLOAD_MAX_BYTES, 6 * 1024 * 1024 * 1024);
+  if (maxBytes > 0 && fileStat.size > maxBytes) {
+    throw new Error(`FEISHU_MINUTES_FILE_TOO_LARGE:${fileStat.size}:${maxBytes}`);
+  }
+
+  if (fileStat.size <= FEISHU_DRIVE_SINGLE_UPLOAD_LIMIT_BYTES) {
+    return uploadFeishuDriveFileAll(filePath, fileName, fileStat.size, token);
+  }
+  return uploadFeishuDriveFileMultipart(filePath, fileName, fileStat.size, token);
+}
+
+function extractFeishuMinuteToken(minuteUrl) {
+  try {
+    const url = new URL(minuteUrl);
+    const parts = url.pathname.split('/').filter(Boolean);
+    const index = parts.indexOf('minutes');
+    if (index >= 0 && parts[index + 1]) return parts[index + 1];
+    return parts.at(-1) || '';
+  } catch {
+    return '';
+  }
+}
+
+async function uploadFeishuMinute(fileToken, token) {
+  const data = await feishuJsonRequest(
+    'POST',
+    '/open-apis/minutes/v1/minutes/upload',
+    { file_token: fileToken },
+    token,
+    '飞书妙记生成'
+  );
+  const minuteUrl = data.minute_url || '';
+  const minuteToken = extractFeishuMinuteToken(minuteUrl);
+  if (!minuteUrl || !minuteToken) {
+    throw new Error(`飞书妙记生成成功但没有返回可用 minute_url：${JSON.stringify(data)}`);
+  }
+  return {
+    minute_url: minuteUrl,
+    minute_token: minuteToken,
+  };
+}
+
+function parseTranscriptTimestamp(raw) {
+  const parts = String(raw || '').split(':').map((part) => Number(part));
+  if (parts.some((part) => !Number.isFinite(part))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return 0;
+}
+
+function normalizeFeishuSpeakerName(raw) {
+  const text = String(raw || '').trim();
+  const speakerMatch = text.match(/^(?:speaker|说话人)\s*(\d+)$/i);
+  if (speakerMatch) return `说话人 ${speakerMatch[1]}`;
+  return normalizeSpeakerName(text || '说话人 1');
+}
+
+function parseFeishuTranscriptSegments(transcript) {
+  const segments = [];
+  let current = null;
+  const pushCurrent = () => {
+    if (current?.text?.trim()) {
+      segments.push({
+        ...current,
+        text: current.text.trim(),
+      });
+    }
+  };
+
+  for (const rawLine of String(transcript || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      pushCurrent();
+      current = null;
+      continue;
+    }
+
+    const withTime = line.match(/^(.{1,30}?)\s+(\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]?\s*(.*)$/);
+    const withColon = line.match(/^((?:speaker|说话人)\s*\d+|[^:：]{1,20})[:：]\s*(.+)$/i);
+    if (withTime) {
+      pushCurrent();
+      current = {
+        speaker: normalizeFeishuSpeakerName(withTime[1]),
+        start: parseTranscriptTimestamp(withTime[2]),
+        end: parseTranscriptTimestamp(withTime[2]),
+        cluster: segments.length + 1,
+        text: withTime[3] || '',
+      };
+      continue;
+    }
+    if (withColon && /^(?:speaker|说话人)\s*\d+$/i.test(withColon[1].trim())) {
+      pushCurrent();
+      current = {
+        speaker: normalizeFeishuSpeakerName(withColon[1]),
+        start: 0,
+        end: 0,
+        cluster: segments.length + 1,
+        text: withColon[2] || '',
+      };
+      continue;
+    }
+
+    if (current) {
+      current.text = `${current.text ? `${current.text}\n` : ''}${line}`;
+    }
+  }
+
+  pushCurrent();
+  return segments;
+}
+
+async function fetchFeishuMinuteArtifacts(minuteToken, token) {
+  const minuteData = await feishuJsonRequest(
+    'GET',
+    `/open-apis/minutes/v1/minutes/${encodeURIComponent(minuteToken)}`,
+    null,
+    token,
+    '飞书妙记详情'
+  );
+  const artifactData = await feishuJsonRequest(
+    'GET',
+    `/open-apis/minutes/v1/minutes/${encodeURIComponent(minuteToken)}/artifacts`,
+    null,
+    token,
+    '飞书妙记产物'
+  );
+  return {
+    minute: minuteData.minute || {},
+    artifacts: artifactData,
+  };
+}
+
+async function pollFeishuMinuteArtifacts(minuteToken, token, messageId = '') {
+  const intervalMs = Math.max(5000, parseInteger(FEISHU_MINUTES_POLL_INTERVAL_MS, 15000));
+  const timeoutMs = Math.max(intervalMs, parseInteger(FEISHU_MINUTES_POLL_TIMEOUT_MS, 7200000));
+  const deadline = Date.now() + timeoutMs;
+  const logPrefix = messageId ? `消息 ${messageId} ` : '';
+  let lastResult = null;
+
+  while (Date.now() < deadline) {
+    try {
+      lastResult = await fetchFeishuMinuteArtifacts(minuteToken, token);
+      const transcript = String(lastResult.artifacts?.transcript || '').trim();
+      console.log(`${logPrefix}飞书妙记产物状态：${minuteToken} ${transcript ? 'ready' : 'processing'}`);
+      if (transcript) return lastResult;
+    } catch (error) {
+      if (!isFeishuMinutesProcessingError(error)) throw error;
+      console.log(`${logPrefix}飞书妙记仍在生成：${minuteToken}`);
+    }
+    await sleep(intervalMs);
+  }
+
+  throw new Error(`飞书妙记生成超时：${minuteToken}${lastResult ? `，最后结果：${JSON.stringify(lastResult)}` : ''}`);
+}
+
+async function transcribeAudioFeishuMinutes(filePath, messageId) {
+  requireFeishuMinutesConfig();
+  const outputDir = path.join(transcriptsDir, messageId);
+  await mkdir(outputDir, { recursive: true });
+
+  const token = await getFeishuMinutesUserAccessToken();
+  const driveUpload = await uploadFeishuDriveFile(filePath, token);
+  await writeFile(path.join(outputDir, 'feishu_drive_upload.json'), JSON.stringify(driveUpload, null, 2), 'utf8');
+  console.log(`消息 ${messageId} 已上传到飞书云空间：${driveUpload.file_token}`);
+
+  const minuteUpload = await uploadFeishuMinute(driveUpload.file_token, token);
+  await writeFile(path.join(outputDir, 'feishu_minutes_upload.json'), JSON.stringify(minuteUpload, null, 2), 'utf8');
+  console.log(`消息 ${messageId} 飞书妙记已创建：${minuteUpload.minute_url}`);
+
+  const detail = await pollFeishuMinuteArtifacts(minuteUpload.minute_token, token, messageId);
+  await writeFile(path.join(outputDir, 'feishu_minutes_artifacts.json'), JSON.stringify(detail, null, 2), 'utf8');
+
+  const transcriptText = String(detail.artifacts?.transcript || '').trim();
+  const segments = parseFeishuTranscriptSegments(transcriptText);
+  const rawPayload = {
+    created_at: new Date().toISOString(),
+    engine: 'feishu minutes',
+    input_file: filePath,
+    drive_upload: driveUpload,
+    minute_upload: minuteUpload,
+    minute: detail.minute,
+    artifacts: detail.artifacts,
+    segments,
+    raw_asr: {
+      duration: segments.length ? Math.max(...segments.map((segment) => Number(segment.end) || 0)) : 0,
+      transcript: transcriptText,
+    },
+  };
+  const rawJsonPath = path.join(outputDir, 'transcript_raw.json');
+  await writeFile(rawJsonPath, JSON.stringify(rawPayload, null, 2), 'utf8');
+  await writeFile(path.join(outputDir, 'transcript.txt'), `${transcriptText}\n`, 'utf8');
+
+  return {
+    text: `${transcriptText}\n`,
+    outputDir,
+    rawJsonPath,
   };
 }
 
@@ -1183,6 +1667,9 @@ async function transcribeAudio(filePath, messageId) {
   if (TRANSCRIBE_PROVIDER === 'openai') {
     return transcribeAudioOpenAI(filePath);
   }
+  if (isFeishuMinutesProvider()) {
+    return transcribeAudioFeishuMinutes(filePath, messageId);
+  }
   if (isVolcengineProvider()) {
     return transcribeAudioVolcengine(filePath, messageId);
   }
@@ -1628,6 +2115,24 @@ async function processAudioMessage(message, sender) {
       );
       return;
     }
+    if (error.message?.startsWith('FEISHU_MINUTES_CONFIG_MISSING:')) {
+      const missing = error.message.split(':')[1];
+      await replyText(
+        message.message_id,
+        `录音已经下载成功，但飞书妙记用户授权还没配置完整，缺少：${missing}。请先在电脑上运行 npm run auth:feishu-minutes 完成授权。`,
+        sender
+      );
+      return;
+    }
+    if (error.message?.startsWith('FEISHU_MINUTES_FILE_TOO_LARGE:')) {
+      const [, size, maxBytes] = error.message.split(':');
+      await replyText(
+        message.message_id,
+        `录音已经下载成功，但文件太大，超过飞书妙记当前上传限制：${size} bytes / ${maxBytes} bytes。`,
+        sender
+      );
+      return;
+    }
     throw error;
   }
 
@@ -1744,6 +2249,10 @@ if (isVolcengineProvider()) {
   console.log(`豆包语音妙记文件来源：${volcengineFileSource()}`);
   console.log(`豆包语音妙记保留原始媒体文件：${parseBoolean(VOLCENGINE_LARK_MINUTES_KEEP_ORIGINAL_MEDIA, false) ? '是' : '否'}`);
   console.log(`豆包语音妙记默认说话人数：${formatSpeakerCountForLog(parseSpeakerCountValue(VOLCENGINE_LARK_MINUTES_NUMBER_OF_SPEAKER, 0))}`);
+}
+if (isFeishuMinutesProvider()) {
+  console.log(`飞书妙记：启用`);
+  console.log(`飞书妙记 Drive 目录：${FEISHU_MINUTES_DRIVE_FOLDER_TOKEN || '授权用户云空间根目录'}`);
 }
 console.log(`GitHub 归档：${rawMaterialSyncEnabled() ? RAW_MATERIAL_REPO_DIR : '未启用'}`);
 console.log('提示：在飞书里发送“测试”或“ping”可以检查机器人是否在线。');

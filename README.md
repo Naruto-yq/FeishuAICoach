@@ -1,6 +1,6 @@
 # Feishu AI Coach
 
-本地飞书机器人：接收飞书群里的录音/音频文件，下载资源，调用豆包语音妙记或本地模型生成逐字稿，并以 `.txt` 文件回复到原消息，同时 @ 发送录音的成员。
+本地飞书机器人：接收飞书群里的录音/音频文件，下载资源，上传到飞书妙记生成逐字稿，并以 `.txt` 文件回复到原消息，同时 @ 发送录音的成员，最后把录音和逐字稿归档到 GitHub。
 
 ## 本地启动
 
@@ -29,12 +29,52 @@ npm run configure:feishu
 - 接收群里 @ 机器人消息的权限
 - 接收群内全部消息的权限
 - 读取用户基础信息的权限，用于让下载音频和逐字稿文件名包含发送人名称
+- 上传文件到云空间的权限
+- 生成飞书妙记、读取飞书妙记基础信息和逐字稿产物的权限
 
-如果“接收群内全部消息”进入管理员审批，需要审批通过并发布新版本后才会生效。
+如果“接收群内全部消息”或“飞书妙记/云空间”相关权限进入管理员审批，需要审批通过并发布新版本后才会生效。
 
-## 豆包语音妙记配置
+## 飞书妙记配置
 
-当前默认使用豆包语音妙记：
+当前默认使用飞书妙记：
+
+```env
+TRANSCRIBE_PROVIDER=feishu_minutes
+FEISHU_OPEN_BASE_URL=https://open.feishu.cn
+FEISHU_ACCOUNTS_BASE_URL=https://accounts.feishu.cn
+FEISHU_MINUTES_REFRESH_TOKEN=
+FEISHU_MINUTES_DRIVE_FOLDER_TOKEN=
+FEISHU_MINUTES_DRIVE_PARENT_TYPE=explorer
+FEISHU_MINUTES_POLL_INTERVAL_MS=15000
+FEISHU_MINUTES_POLL_TIMEOUT_MS=7200000
+FEISHU_MINUTES_UPLOAD_MAX_BYTES=6442450944
+```
+
+飞书妙记上传接口需要用户身份授权。首次使用先运行：
+
+```bash
+npm run configure:feishu
+npm run auth:feishu-minutes
+```
+
+`npm run auth:feishu-minutes` 会给出一个飞书授权链接。用飞书打开并确认后，脚本会把 `FEISHU_MINUTES_REFRESH_TOKEN` 写入 `.env`。之后机器人会自动用 refresh token 换取 user access token。
+
+飞书妙记主流程：
+
+- 机器人先从飞书群下载录音到本地 `downloads/`
+- 使用授权用户身份上传录音到飞书云空间
+- 调用飞书妙记上传接口生成妙记
+- 轮询飞书妙记产物，拿到逐字稿
+- 按当前模板生成 `.txt` 文件并回复群消息
+- 把原始录音和逐字稿同步到 GitHub `raw_material`
+
+`FEISHU_MINUTES_DRIVE_FOLDER_TOKEN` 为空时，录音会上传到授权用户的云空间根目录。如果想单独建一个“AI Coach 录音”文件夹，可以把这个文件夹 URL 里的 folder token 填进来。
+
+飞书妙记官方上传链路支持 `.m4a` 等常见音视频格式，原始媒体最大 6GB、最长 6 小时。
+
+## 豆包语音妙记配置（可选兜底）
+
+如果需要切回豆包语音妙记：
 
 ```env
 TRANSCRIBE_PROVIDER=volc_lark_minutes

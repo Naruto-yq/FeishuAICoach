@@ -10,7 +10,7 @@ if (!appId) {
 }
 
 console.log('准备打开飞书应用配置确认页。');
-console.log('确认后会给当前应用添加消息权限和接收消息事件。');
+console.log('确认后会给当前应用添加消息、云空间上传和飞书妙记权限。');
 
 const result = await Lark.registerApp({
   appId,
@@ -24,6 +24,13 @@ const result = await Lark.registerApp({
         'im:message.group_at_msg:readonly',
         'im:message.group_msg:readonly',
         'contact:user.base:readonly',
+      ],
+      user: [
+        'drive:file:upload',
+        'drive:drive.metadata:readonly',
+        'minutes:minutes.upload:write',
+        'minutes:minutes.basic:read',
+        'minutes:minutes.artifacts:read',
       ],
     },
     events: {
