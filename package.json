@@ -1,0 +1,19 @@
+{
+  "name": "feishu-ai-coach",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "configure:feishu": "node scripts/configure-feishu-app.js",
+    "start": "node src/index.js",
+    "check": "node --check src/index.js"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.67.0",
+    "dotenv": "^16.4.7",
+    "openai": "^4.104.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

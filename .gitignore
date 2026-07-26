@@ -1,0 +1,7 @@
+.env
+node_modules/
+downloads/
+transcripts/
+logs/
+bot.pid
+npm-debug.log*
