@@ -23,7 +23,9 @@ const result = await Lark.registerApp({
         'im:resource',
         'im:message.group_at_msg:readonly',
         'im:message.group_msg:readonly',
+        'im:chat.members:read',
         'contact:user.base:readonly',
+        'docx:document:readonly',
       ],
       user: [
         'drive:file:upload',

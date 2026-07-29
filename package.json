@@ -6,7 +6,11 @@
   "scripts": {
     "auth:feishu-minutes": "node scripts/feishu-minutes-auth.js",
     "configure:feishu": "node scripts/configure-feishu-app.js",
-    "start": "node src/index.js",
+    "refresh:feishu-cookie": "node scripts/refresh-feishu-minutes-cookie.js",
+    "start": "node scripts/refresh-feishu-minutes-cookie.js --optional && node src/index.js",
+    "start:console": "bash scripts/start-with-logs.sh",
+    "logs:tail": "tail -f logs/feishu-ai-coach.log",
+    "console:attach": "screen -r feishu-ai-coach",
     "check": "node --check src/index.js"
   },
   "dependencies": {
@@ -15,7 +19,8 @@
     "axios": "^1.18.1",
     "dotenv": "^16.4.7",
     "form-data": "^4.0.6",
-    "openai": "^4.104.0"
+    "openai": "^4.104.0",
+    "playwright-core": "^1.61.1"
   },
   "engines": {
     "node": ">=18"
