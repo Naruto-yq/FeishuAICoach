@@ -1,0 +1,31 @@
+[Unit]
+Description=BL71 Feishu alert relay (isolated from recording bot)
+After=network-online.target juan-beauty-crm-live.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=feishu-alerts
+Group=feishu-alerts
+WorkingDirectory=/opt/products/feishu-ai-coach/live/current
+EnvironmentFile=/etc/feishu-ai-coach/alerts.env
+ExecStart=/usr/bin/node /opt/products/feishu-ai-coach/live/current/src/alert-server.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=192M
+CPUQuota=30%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

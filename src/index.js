@@ -6,15 +6,23 @@ import OpenAI from 'openai';
 import { TosClient, TosClientError, TosServerError } from '@volcengine/tos-sdk';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, open, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { copyFile, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 dotenv.config({ path: path.join(rootDir, '.env') });
+
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (error) => {
+    if (error?.code === 'EPIPE') return;
+    throw error;
+  });
+}
 
 const downloadsDir = path.join(rootDir, 'downloads');
 const transcriptsDir = path.join(rootDir, 'transcripts');
@@ -35,7 +43,13 @@ const {
   PROCESSING_CONCURRENCY = '1',
   PROCESSING_RECENT_AUDIO_FALLBACK = 'true',
   PROCESSING_DEDUP_COMPLETED_WINDOW_MS = String(6 * 60 * 60 * 1000),
+  PROCESSING_COMPLETED_HISTORY_ENABLED = 'true',
+  PROCESSING_COMPLETED_HISTORY_MAX_ITEMS = '5000',
   PROCESSING_TASK_TIMEOUT_MS = String(45 * 60 * 1000),
+  PROCESSING_AUTO_CATCHUP_ENABLED = 'true',
+  PROCESSING_AUTO_CATCHUP_INTERVAL_MS = '60000',
+  PROCESSING_AUTO_CATCHUP_MAX_PER_CHAT = '20',
+  PROCESSING_AUTO_CATCHUP_STARTUP_LOOKBACK_MS = '0',
   BATCH_SELECTION_MAX_ITEMS = '20',
   BATCH_SELECTION_EXPIRES_MS = String(24 * 60 * 60 * 1000),
   VOLCENGINE_LARK_MINUTES_API_KEY,
@@ -84,6 +98,9 @@ const {
   RAW_MATERIAL_MAX_FILE_BYTES = '100000000',
   GIT_COMMAND_TIMEOUT_MS = '300000',
   FEISHU_OPEN_BASE_URL = 'https://open.feishu.cn',
+  FEISHU_FILE_DOWNLOAD_TIMEOUT_MS = '180000',
+  FEISHU_FILE_DOWNLOAD_MAX_ATTEMPTS = '3',
+  FEISHU_FILE_DOWNLOAD_RANGE_BLOCK_BYTES = String(8 * 1024 * 1024),
   FEISHU_MINUTES_USER_ACCESS_TOKEN,
   FEISHU_MINUTES_REFRESH_TOKEN,
   FEISHU_MINUTES_DRIVE_FOLDER_TOKEN = '',
@@ -96,6 +113,8 @@ const {
   FEISHU_MINUTES_WEB_BASE_URL = 'https://meetings.feishu.cn',
   FEISHU_MINUTES_SPACE_BASE_URL = 'https://internal-api-space.feishu.cn',
   FEISHU_MINUTES_WEB_UPLOAD_BLOCK_BYTES = String(4 * 1024 * 1024),
+  FEISHU_MINUTES_WEB_UPLOAD_BLOCK_TIMEOUT_MS = '45000',
+  FEISHU_MINUTES_WEB_UPLOAD_BLOCK_MAX_ATTEMPTS = '3',
   FEISHU_MINUTES_WEB_UPLOAD_LANGUAGE = 'mixed',
   BL71_REPO_DIR = path.resolve(rootDir, '../BL71_AI4Beauty'),
   AI_ANALYSIS_ENABLED = 'true',
@@ -103,16 +122,40 @@ const {
   SERVICE_ANALYSIS_PROMPT_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/prompts/美容师服务分析_prompt.md'),
   SERVICE_ANALYSIS_EXPERIMENTS_DIR = path.resolve(rootDir, '../BL71_AI4Beauty/experiments'),
   SERVICE_ANALYSIS_DAILY_DIR_SUFFIX = '美容师服务分析',
+  SERVICE_ANALYSIS_REPORT_FILE_SUFFIX = '美容师服务分析报告',
+  DAILY_REVIEW_PROMPT_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/prompts/当日复盘总结_prompt.md'),
+  DAILY_REVIEW_DAILY_DIR_SUFFIX = '当日复盘总结',
+  DAILY_REVIEW_REPORT_FILE_SUFFIX = '当日复盘总结报告',
+  RECORDING_TYPE_DETECTION_ENABLED = 'true',
+  RECORDING_TYPE_PROMPT_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/prompts/录音类型识别_prompt.md'),
+  RECORDING_TYPE_TIMEOUT_MS = '180000',
+  RECORDING_TYPE_MAX_TRANSCRIPT_CHARS = '24000',
+  RECORDING_TYPE_RULE_CONFIDENCE_THRESHOLD = '0.88',
+  RECORDING_TYPE_AI_CONFIDENCE_THRESHOLD = '0.75',
   PROFILE_UPDATE_ENABLED = 'true',
   PROFILE_UPDATE_PROMPT_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/prompts/美容师画像和客户画像更新_prompt.md'),
   PROFILE_UPDATE_TIMEOUT_MS = '900000',
   PROFILE_UPDATE_MAX_CONTEXT_CHARS = '120000',
+  CUSTOMER_PROFILE_V3_ENABLED = 'true',
+  CUSTOMER_PROFILE_V3_PIPELINE_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/scripts/customer-profile-v3-pipeline.mjs'),
+  CUSTOMER_PROFILE_V3_DEPLOY_ENABLED = 'true',
+  CUSTOMER_PROFILE_V3_TIMEOUT_MS = '1800000',
   XIAOMIAN_AO_ENABLED = 'true',
   XIAOMIAN_AO_PROMPT_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/prompts/小棉袄_标准_prompt.md'),
   XIAOMIAN_AO_OUTPUTS_DIR = path.resolve(rootDir, '../BL71_AI4Beauty/outputs/a_小棉袄'),
   XIAOMIAN_AO_TIMEOUT_MS = '600000',
   XIAOMIAN_AO_MAX_CONTEXT_CHARS = '100000',
   XIAOMIAN_AO_SEARCH_FILE_LIMIT = '20',
+  APPOINTMENT_REMINDER_ENABLED = 'true',
+  APPOINTMENT_REMINDER_PROMPT_PATH = path.resolve(rootDir, '../BL71_AI4Beauty/prompts/客情提醒_prompt.md'),
+  APPOINTMENT_REMINDER_DAILY_DIR_SUFFIX = '客情提醒',
+  APPOINTMENT_REMINDER_TIMEOUT_MS = '600000',
+  APPOINTMENT_REMINDER_MAX_CONTEXT_CHARS = '60000',
+  APPOINTMENT_REMINDER_SEARCH_FILE_LIMIT = '6',
+  APPOINTMENT_REMINDER_IMAGE_OCR_REASONING_EFFORT = 'medium',
+  APPOINTMENT_REMINDER_HTML_REASONING_EFFORT = 'high',
+  APPOINTMENT_REMINDER_TEST_CHAT_IDS = '',
+  FEISHU_AI_COACH_LOG_FILE = path.join(rootDir, 'logs', 'feishu-ai-coach.log'),
   CODEX_CLI_PATH = '/opt/homebrew/bin/codex',
   CODEX_MODEL = 'gpt-5.5',
   CODEX_REASONING_EFFORT = 'xhigh',
@@ -149,6 +192,8 @@ const LOCAL_MEDIA_EXTENSIONS = new Set([
 ]);
 const VOLCENGINE_AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.aac', '.flac', '.ogg']);
 const VOLCENGINE_VIDEO_EXTENSIONS = new Set(['.mp4', '.avi', '.mkv', '.mov', '.flv', '.wmv']);
+const LOCAL_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.bmp']);
+const feishuAiCoachLogFilePath = path.resolve(rootDir, FEISHU_AI_COACH_LOG_FILE);
 
 if (!FEISHU_APP_ID || !FEISHU_APP_SECRET) {
   console.error('缺少飞书应用配置，请检查 .env 里的 FEISHU_APP_ID 和 FEISHU_APP_SECRET。');
@@ -171,32 +216,70 @@ const wsClient = new Lark.WSClient({
 const openai = OPENAI_API_KEY ? new OpenAI({ apiKey: OPENAI_API_KEY }) : null;
 const seenMessageIds = new Set();
 const senderNameCache = new Map();
+const chatOwnerCache = new Map();
 const senderNameAliases = parseSenderNameAliases(FEISHU_SENDER_NAME_ALIASES);
+const appointmentReminderTestChatIds = parseDelimitedSet(APPOINTMENT_REMINDER_TEST_CHAT_IDS);
+const appointmentReminderImageKeys = new Set();
 const senderNameLookupWarnings = new Set();
 let volcengineTosClient = null;
 let feishuMinutesTokenCache = null;
+let feishuTenantTokenCache = null;
 let githubSyncQueue = Promise.resolve();
 const processingConcurrency = Math.max(1, parseInteger(PROCESSING_CONCURRENCY, 1));
 const processingQueue = [];
 const activeProcessingTasks = new Map();
 const processingTaskMessageIds = new Set();
 const recentlyCompletedProcessing = new Map();
+const processedMessageHistory = new Map();
 const processingQueueStatePath = path.join(rootDir, 'data', 'processing-queue.json');
+const processedMessagesStatePath = path.join(rootDir, 'data', 'processed-messages.json');
 const processingCompletedDedupWindowMs = Math.max(
   0,
   parseInteger(PROCESSING_DEDUP_COMPLETED_WINDOW_MS, 6 * 60 * 60 * 1000)
 );
+const processingCompletedHistoryMaxItems = Math.max(
+  100,
+  parseInteger(PROCESSING_COMPLETED_HISTORY_MAX_ITEMS, 5000)
+);
 const processingTaskTimeoutMs = Math.max(0, parseInteger(PROCESSING_TASK_TIMEOUT_MS, 45 * 60 * 1000));
+const feishuFileDownloadTimeoutMs = Math.max(10_000, parseInteger(FEISHU_FILE_DOWNLOAD_TIMEOUT_MS, 180_000));
+const feishuFileDownloadMaxAttempts = Math.max(1, parseInteger(FEISHU_FILE_DOWNLOAD_MAX_ATTEMPTS, 3));
+const feishuFileDownloadRangeBlockBytes = Math.max(
+  1024 * 1024,
+  parseInteger(FEISHU_FILE_DOWNLOAD_RANGE_BLOCK_BYTES, 8 * 1024 * 1024)
+);
+const feishuMinutesWebUploadBlockTimeoutMs = Math.max(
+  10_000,
+  parseInteger(FEISHU_MINUTES_WEB_UPLOAD_BLOCK_TIMEOUT_MS, 45_000)
+);
+const feishuMinutesWebUploadBlockMaxAttempts = Math.max(
+  1,
+  parseInteger(FEISHU_MINUTES_WEB_UPLOAD_BLOCK_MAX_ATTEMPTS, 3)
+);
 const gitCommandTimeoutMs = Math.max(0, parseInteger(GIT_COMMAND_TIMEOUT_MS, 300000));
 const batchSelectionMaxItems = Math.max(1, parseInteger(BATCH_SELECTION_MAX_ITEMS, 20));
 const batchSelectionExpiresMs = Math.max(0, parseInteger(BATCH_SELECTION_EXPIRES_MS, 24 * 60 * 60 * 1000));
 const batchSelections = new Map();
 const batchSelectionStatePath = path.join(rootDir, 'data', 'batch-selections.json');
+const processingAutoCatchupIntervalMs = Math.max(0, parseInteger(PROCESSING_AUTO_CATCHUP_INTERVAL_MS, 60000));
+const processingAutoCatchupMaxPerChat = Math.max(1, parseInteger(PROCESSING_AUTO_CATCHUP_MAX_PER_CHAT, 20));
+const processingAutoCatchupStartupLookbackMs = Math.max(0, parseInteger(PROCESSING_AUTO_CATCHUP_STARTUP_LOOKBACK_MS, 0));
+const knownChatsStatePath = path.join(rootDir, 'data', 'known-chats.json');
+const knownChatCursors = new Map();
+const autoCatchupSeenMessageIds = new Set();
 let activeProcessingCount = 0;
 let processingTaskSeq = 0;
+let autoCatchupRunning = false;
+let autoCatchupTimer = null;
+
+const ANALYSIS_TYPE_SERVICE = 'service_conversation';
+const ANALYSIS_TYPE_DAILY_REVIEW = 'daily_review';
+const ANALYSIS_TYPE_MIXED = 'mixed';
+const ANALYSIS_TYPE_UNKNOWN = 'unknown';
 
 function parseJson(raw, fallback = {}) {
   if (!raw) return fallback;
+  if (typeof raw === 'object') return raw;
   try {
     return JSON.parse(raw);
   } catch {
@@ -211,6 +294,11 @@ function parseBoolean(raw, fallback = false) {
 
 function parseInteger(raw, fallback) {
   const value = Number.parseInt(String(raw), 10);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function parseNumber(raw, fallback) {
+  const value = Number.parseFloat(String(raw));
   return Number.isFinite(value) ? value : fallback;
 }
 
@@ -289,6 +377,15 @@ function parseSenderNameAliases(raw) {
   return aliases;
 }
 
+function parseDelimitedSet(raw) {
+  return new Set(
+    String(raw || '')
+      .split(/[,\n;]/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  );
+}
+
 function compactAliasKey(value) {
   return String(value || '').trim().replace(/\s+/g, '');
 }
@@ -320,6 +417,324 @@ function safeNamePart(name, fallback = '用户') {
   return sanitizeFileName(name || fallback).replace(/^\.+$/, fallback) || fallback;
 }
 
+function cleanPersonNamePart(value) {
+  return String(value || '')
+    .replace(/\.(?:aac|flac|m4a|mp3|mp4|ogg|opus|wav|webm|wma)$/i, '')
+    .replace(/^[\s_-]+|[\s_-]+$/g, '')
+    .trim();
+}
+
+const BEAUTICIAN_NAME_ALIASES = new Map([
+  ['琴', '淑琴'],
+  ['零', '淑琴'],
+  ['珡', '淑琴'],
+  ['淑琴', '淑琴'],
+  ['可', '可可'],
+  ['可可', '可可'],
+  ['妃', '妃妃'],
+  ['菲', '妃妃'],
+  ['姣', '妃妃'],
+  ['妃妃', '妃妃'],
+  ['菲菲', '妃妃'],
+  ['靓', '陈靓靓'],
+  ['靚', '陈靓靓'],
+  ['靓靓', '陈靓靓'],
+  ['靚靚', '陈靓靓'],
+  ['陈靓靓', '陈靓靓'],
+  ['陈靚靚', '陈靓靓'],
+]);
+const KNOWN_APPOINTMENT_BEAUTICIAN_NAMES = new Set([...BEAUTICIAN_NAME_ALIASES.values(), '均']);
+
+function canonicalBeauticianName(value) {
+  const compact = cleanPersonNamePart(value).replace(/\s+/g, '');
+  if (!compact) return '';
+  return BEAUTICIAN_NAME_ALIASES.get(compact) || compact;
+}
+
+function normalizeAppointmentBeauticianGroupName(rawName, proposedName = '') {
+  const raw = cleanPersonNamePart(rawName);
+  const proposed = canonicalBeauticianName(proposedName || rawName);
+  const rawCompact = raw.replace(/\s+/g, '');
+  if (rawCompact && BEAUTICIAN_NAME_ALIASES.has(rawCompact)) {
+    return {
+      name: canonicalBeauticianName(rawCompact),
+      rawName: raw,
+      unknownBeautician: false,
+    };
+  }
+  if (proposed && KNOWN_APPOINTMENT_BEAUTICIAN_NAMES.has(proposed)) {
+    return {
+      name: proposed,
+      rawName: raw || proposed,
+      unknownBeautician: false,
+    };
+  }
+  const displayRaw = raw || proposed || '未识别';
+  return {
+    name: `表头待确认-${displayRaw.slice(0, 8)}`,
+    rawName: displayRaw,
+    unknownBeautician: true,
+  };
+}
+
+function beauticianNameAliasCandidates(value) {
+  const canonical = canonicalBeauticianName(value);
+  const candidates = new Set([cleanPersonNamePart(value), canonical].filter(Boolean));
+  for (const [alias, target] of BEAUTICIAN_NAME_ALIASES.entries()) {
+    if (target === canonical) candidates.add(alias);
+  }
+  return [...candidates].sort((a, b) => b.length - a.length);
+}
+
+function looksLikePersonNamePart(value, role = 'person') {
+  const text = cleanPersonNamePart(value);
+  const compact = text.replace(/\s+/g, '');
+  if (!compact || /^[\d._-]+$/.test(compact)) return false;
+  if (role === 'customer' && /[\dA-Za-z]/.test(compact)) return false;
+  if (/^(新)?录音\d*$|^音频\d*$|^语音\d*$|^文件\d*$|^文字记录\d*$|^逐字稿\d*$/i.test(compact)) {
+    return false;
+  }
+  if (role === 'beautician') {
+    if (compact.length > 8) return false;
+    if (/美容|养生|健康|管理|SPA|中心|门店|花城|科技园|本源/.test(compact)) return false;
+  }
+  if (role === 'customer' && compact.length > 16) return false;
+  return /[\u4e00-\u9fffA-Za-z]/.test(compact);
+}
+
+function normalizeChineseCustomerNamePart(value) {
+  const text = cleanPersonNamePart(value);
+  let compact = text.replace(/\s+/g, '');
+  compact = compact.replace(/^[A-Za-z]*\d{1,6}(?:号)?(?=[\u4e00-\u9fff])/, '');
+  compact = compact
+    .replace(/(?:20\d{2}[年._-]?)?(?:0?[1-9]|1[0-2])[月._-](?:0?[1-9]|[12]\d|3[01])(?:日)?$/, '')
+    .replace(/[-_.]+$/, '');
+  if (!looksLikePersonNamePart(compact, 'customer')) return '';
+  if (BEAUTICIAN_NAME_ALIASES.has(compact) || KNOWN_APPOINTMENT_BEAUTICIAN_NAMES.has(compact)) return '';
+  if (/^(?:新)?录音(?:[_-]?\d+)?$|^音频(?:[_-]?\d+)?$|^语音(?:[_-]?\d+)?$|^文件(?:[_-]?\d+)?$/i.test(compact)) return '';
+  if (/^(?:文字记录|智能纪要|逐字稿|录音文字稿|会议纪要)/.test(compact)) return '';
+  if (/美容|美丽永恒|养生|健康|管理|SPA|中心|门店|花城|科技园|本源|会所|工作室|店$|路$|园$|城$/.test(compact)) {
+    return '';
+  }
+  if (/^[\u4e00-\u9fff]{1,4}(?:姐|女士|先生|哥|总|姨|叔|阿姨|小姐|老师)$/.test(compact)) return compact;
+  if (/^[\u4e00-\u9fff]{2,4}$/.test(compact)) return compact;
+  return '';
+}
+
+function extractConcatenatedBeauticianCustomerName(value) {
+  const normalized = String(value || '').replace(/[－—–]/g, '-').replace(/[。．]/g, '.');
+  const withoutTrailingDate = normalized
+    .replace(/[-_.\s]*(?:20\d{2}[年._-]?)?(?:0?[1-9]|1[0-2])[月._-](?:0?[1-9]|[12]\d|3[01])(?:日)?\s*$/, '')
+    .trim();
+  const [leadingNameChunk] = withoutTrailingDate.split(/[-_.]/);
+  const compact = cleanPersonNamePart(leadingNameChunk).replace(/\s+/g, '');
+  if (!compact || /[\dA-Za-z]/.test(compact)) return null;
+
+  const aliases = [...BEAUTICIAN_NAME_ALIASES.entries()]
+    .sort((a, b) => b[0].length - a[0].length);
+  for (const [alias, beauticianName] of aliases) {
+    if (!compact.startsWith(alias) || compact === alias) continue;
+    const customerName = normalizeChineseCustomerNamePart(compact.slice(alias.length));
+    if (!customerName) continue;
+    return {
+      beauticianName,
+      customerName,
+    };
+  }
+  return null;
+}
+
+function looksLikeStandaloneCustomerNamePart(value) {
+  return Boolean(normalizeChineseCustomerNamePart(value));
+}
+
+function parseDateFromRecordingName(value, fallbackDate = null) {
+  const text = String(value || '');
+  const currentYear = Number(new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+  }).format(fallbackDate || new Date()));
+
+  const candidates = [
+    /(?:^|[^\d])(?<year>20\d{2})[年._-]?(?<month>0?[1-9]|1[0-2])[月._-]?(?<day>0?[1-9]|[12]\d|3[01])(?:日)?(?:[^\d]|$)/,
+    /(?:^|[^\d])(?<shortYear>\d{2})[年._-](?<month>0?[1-9]|1[0-2])[月._-](?<day>0?[1-9]|[12]\d|3[01])(?:日)?(?:[^\d]|$)/,
+    /(?:^|[^\d])(?<month>0?[1-9]|1[0-2])[月._-](?<day>0?[1-9]|[12]\d|3[01])(?:日)?(?:[^\d]|$)/,
+  ];
+
+  for (const pattern of candidates) {
+    const match = text.match(pattern);
+    if (!match?.groups) continue;
+    const shortYear = match.groups.shortYear ? Number(match.groups.shortYear) : 0;
+    const year = Number(match.groups.year || (shortYear ? 2000 + shortYear : currentYear));
+    const month = Number(match.groups.month);
+    const day = Number(match.groups.day);
+    const parsed = new Date(year, month - 1, day);
+    if (parsed.getFullYear() === year && parsed.getMonth() === month - 1 && parsed.getDate() === day) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+function extractRecordingNameMetadata(originalStem, fallbackDate = null) {
+  const stem = String(originalStem || '').trim();
+  const normalized = stem.replace(/[－—–]/g, '-').replace(/[。．]/g, '.');
+  const parsedDate = parseDateFromRecordingName(normalized, fallbackDate);
+  const concatenatedName = extractConcatenatedBeauticianCustomerName(normalized);
+  if (concatenatedName) {
+    return {
+      ...concatenatedName,
+      date: parsedDate,
+      source: 'recording_name',
+    };
+  }
+  const datedSingleCustomerName = normalizeChineseCustomerNamePart(normalized);
+  if (datedSingleCustomerName) {
+    return {
+      beauticianName: '',
+      customerName: datedSingleCustomerName,
+      date: parsedDate,
+      source: 'recording_name_single_customer',
+    };
+  }
+  const dashIndex = normalized.indexOf('-');
+  const underscoreIndex = normalized.indexOf('_');
+  const dotIndex = normalized.indexOf('.');
+  const nameSeparatorIndex = underscoreIndex > 0
+    ? underscoreIndex
+    : dotIndex > 0 && (dashIndex < 0 || dotIndex < dashIndex)
+      ? dotIndex
+      : -1;
+
+  if (nameSeparatorIndex <= 0) {
+    const dashParts = normalized.split('-').map(cleanPersonNamePart).filter(Boolean);
+    if (dashParts.length >= 2) {
+      const [beauticianName, customerCandidate] = dashParts;
+      const customerName = normalizeChineseCustomerNamePart(customerCandidate);
+      if (
+        looksLikePersonNamePart(beauticianName, 'beautician')
+        && customerName
+      ) {
+        return {
+          beauticianName: canonicalBeauticianName(beauticianName),
+          customerName,
+          date: parsedDate,
+          source: 'recording_name',
+        };
+      }
+    }
+    const singleCustomerName = normalizeChineseCustomerNamePart(normalized);
+    return {
+      beauticianName: '',
+      customerName: singleCustomerName,
+      date: parsedDate,
+      source: singleCustomerName ? 'recording_name_single_customer' : '',
+    };
+  }
+
+  const beforeSeparator = cleanPersonNamePart(normalized.slice(0, nameSeparatorIndex));
+  const afterSeparator = normalized.slice(nameSeparatorIndex + 1);
+  const [customerCandidate] = afterSeparator.split(/[-_.]/);
+  const beauticianName = cleanPersonNamePart(beforeSeparator);
+  const customerName = normalizeChineseCustomerNamePart(customerCandidate);
+  if (
+    !looksLikePersonNamePart(beauticianName, 'beautician')
+    || !looksLikePersonNamePart(customerName, 'customer')
+  ) {
+    return {
+      beauticianName: '',
+      customerName: '',
+      date: parsedDate,
+      source: '',
+    };
+  }
+
+  return {
+    beauticianName: canonicalBeauticianName(beauticianName),
+    customerName,
+    date: parsedDate,
+    source: 'recording_name',
+  };
+}
+
+function escapeRegExpText(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function removeKnownRecordingNamePrefix(originalStem, beauticianName, customerName) {
+  const stem = String(originalStem || '').trim();
+  const beautician = canonicalBeauticianName(beauticianName);
+  const customer = cleanPersonNamePart(customerName);
+  if (!stem || !beautician || !customer) return stem;
+  const normalizedStem = cleanPersonNamePart(stem);
+  if (normalizedStem === beautician || normalizedStem === customer) return '';
+
+  for (const candidate of beauticianNameAliasCandidates(beauticianName)) {
+    const prefix = new RegExp(
+      `^${escapeRegExpText(candidate)}[\\s._-]*${escapeRegExpText(customer)}(?=(?:\\d{1,2}[月._-]\\d{1,2}|[\\s._-]+|$))`,
+      'i'
+    );
+    const nextStem = stem.replace(prefix, '').replace(/^[\s._-]+/, '').trim();
+    if (nextStem !== stem) return nextStem;
+  }
+  return stem;
+}
+
+function stripLeadingFileTimestamp(stem) {
+  return String(stem || '')
+    .trim()
+    .replace(/^20\d{2}[-_.]\d{1,2}[-_.]\d{1,2}[-_.]\d{1,2}[-_.]\d{1,2}[-_.]\d{1,2}[-_.\s]+/, '')
+    .trim();
+}
+
+function resolveRecordingNameMetadata(originalStem, fallbackDate = null, audioPath = null) {
+  const candidates = [];
+  const addCandidate = (value) => {
+    const text = String(value || '').trim();
+    if (text && !candidates.includes(text)) candidates.push(text);
+  };
+
+  addCandidate(originalStem);
+  addCandidate(stripLeadingFileTimestamp(originalStem));
+  if (audioPath) {
+    const audioStem = stemOf(path.basename(audioPath), '');
+    addCandidate(audioStem);
+    addCandidate(stripLeadingFileTimestamp(audioStem));
+  }
+
+  let fallbackMeta = null;
+  for (const candidate of candidates) {
+    const meta = extractRecordingNameMetadata(candidate, fallbackDate);
+    const withCandidate = { ...meta, matchedStem: candidate };
+    if (!fallbackMeta || (!fallbackMeta.date && meta.date)) fallbackMeta = withCandidate;
+    if (meta.source === 'recording_name') return withCandidate;
+  }
+
+  return fallbackMeta || {
+    beauticianName: '',
+    customerName: '',
+    date: fallbackDate,
+    source: '',
+    matchedStem: String(originalStem || ''),
+  };
+}
+
+function inferSingleCustomerNameFromRecordingStem(originalStem) {
+  const directName = normalizeChineseCustomerNamePart(stripLeadingFileTimestamp(originalStem));
+  return directName || '';
+}
+
+function buildCustomerServiceFileBase(date, beauticianName, customerName, originalStem, suffix) {
+  const canonicalBeautician = canonicalBeauticianName(beauticianName);
+  const beautician = safeNamePart(canonicalBeautician, '美容师未识别');
+  const customer = safeNamePart(customerName, '客户名未知');
+  const remainingStem = removeKnownRecordingNamePrefix(originalStem, canonicalBeautician || beauticianName, customerName);
+  const parts = [formatFileTimestamp(date), beautician, customer];
+  if (remainingStem) parts.push(safeNamePart(remainingStem, '录音'));
+  parts.push(suffix);
+  return safeNamePart(parts.join('-'), suffix);
+}
+
 function isPlaceholderSenderName(name, senderId = '') {
   const text = String(name || '').trim();
   if (!text) return true;
@@ -339,6 +754,11 @@ function hasSupportedAudioExtension(fileName) {
   return LOCAL_MEDIA_EXTENSIONS.has(ext);
 }
 
+function hasSupportedImageExtension(fileName) {
+  const ext = path.extname(fileName).toLowerCase();
+  return LOCAL_IMAGE_EXTENSIONS.has(ext);
+}
+
 function buildDownloadName(messageId, messageType, content) {
   const rawName = content.file_name || content.name;
   if (rawName && hasSupportedAudioExtension(rawName)) {
@@ -353,6 +773,38 @@ function buildDownloadName(messageId, messageType, content) {
   return `${messageId}.ogg`;
 }
 
+function buildImageDownloadName(messageId, messageType, content) {
+  const rawName = content.file_name || content.name || content.title;
+  if (rawName && hasSupportedImageExtension(rawName)) return sanitizeFileName(rawName);
+  const ext = String(content.image_key || '').toLowerCase().includes('png') ? '.png' : '.jpg';
+  return sanitizeFileName(`${messageId}${ext}`);
+}
+
+function findFirstImageKeyInMessageContent(value) {
+  if (!value) return '';
+  if (typeof value !== 'object') return '';
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const imageKey = findFirstImageKeyInMessageContent(item);
+      if (imageKey) return imageKey;
+    }
+    return '';
+  }
+  if ((value.tag === 'img' || value.type === 'img' || value.tag === 'image') && (value.image_key || value.imageKey)) {
+    return value.image_key || value.imageKey;
+  }
+  for (const child of Object.values(value)) {
+    const imageKey = findFirstImageKeyInMessageContent(child);
+    if (imageKey) return imageKey;
+  }
+  return '';
+}
+
+function localizedSenderName(sender = {}) {
+  const names = sender.sender_i18n_names || sender.i18n_names || sender.name_i18n || {};
+  return names.zh_cn || names.zh_CN || names['zh-CN'] || names.en_us || names.en_US || names['en-US'] || '';
+}
+
 function getMessage(data) {
   const event = data?.event || data;
   return event?.message || null;
@@ -362,7 +814,7 @@ function getSender(data) {
   const event = data?.event || data;
   const sender = event?.sender || {};
   const senderId = sender.sender_id || {};
-  const eventName = sender.name || sender.sender_name || '';
+  const eventName = localizedSenderName(sender) || sender.name || sender.sender_name || '';
   const fallbackName = senderId.open_id || senderId.user_id || senderId.union_id || '用户';
 
   return {
@@ -382,8 +834,8 @@ function senderFromMessageItem(item) {
   return {
     id: fallbackId,
     idType: senderId.open_id || sender.id ? 'open_id' : senderId.user_id ? 'user_id' : 'union_id',
-    name: sender.sender_name || sender.name || fallbackName,
-    hasRealName: isUsableSenderName(sender.sender_name || sender.name, fallbackId),
+    name: localizedSenderName(sender) || sender.sender_name || sender.name || fallbackName,
+    hasRealName: isUsableSenderName(localizedSenderName(sender) || sender.sender_name || sender.name, fallbackId),
   };
 }
 
@@ -464,6 +916,42 @@ async function getSenderNameFromChatMember(message, sender) {
   return '';
 }
 
+async function getChatOwnerSender(message) {
+  const chatId = chatIdOf(message);
+  if (!chatId) return null;
+  if (chatOwnerCache.has(chatId)) return chatOwnerCache.get(chatId);
+
+  try {
+    const resp = await client.im.v1.chat.get({
+      path: { chat_id: chatId },
+    });
+    const ownerId = resp?.data?.owner_id || resp?.data?.ownerId || resp?.data?.owner?.owner_id || '';
+    if (!ownerId) return null;
+
+    const owner = {
+      id: ownerId,
+      idType: 'open_id',
+      name: '群主',
+      hasRealName: false,
+    };
+    const chatMemberName = await getSenderNameFromChatMember(message, owner);
+    const resolvedOwner = chatMemberName
+      ? { ...owner, name: chatMemberName, hasRealName: true }
+      : owner;
+    chatOwnerCache.set(chatId, resolvedOwner);
+    return resolvedOwner;
+  } catch (error) {
+    const payload = error?.response?.data;
+    const code = payload?.code || error?.code || 'unknown';
+    const warnKey = `chat-owner:${chatId}:${code}`;
+    if (!senderNameLookupWarnings.has(warnKey)) {
+      senderNameLookupWarnings.add(warnKey);
+      console.warn('无法读取群主信息，失败提示将不 @ 录音发送人。', payload || error?.message || error);
+    }
+    return null;
+  }
+}
+
 function cacheResolvedSenderName(cacheKey, sender, name) {
   if (!isUsableSenderName(name, sender?.id)) return null;
   senderNameCache.set(cacheKey, name);
@@ -533,6 +1021,66 @@ async function resolveSenderName(sender, message = null) {
   return { ...sender, hasRealName: false };
 }
 
+function isFeishuOpenId(value) {
+  return /^ou_[A-Za-z0-9_-]{8,}$/.test(String(value || ''));
+}
+
+function canonicalSenderAliasName(value) {
+  return canonicalBeauticianName(value) || normalizeEntityName(value);
+}
+
+function mentionSenderFromAlias(beauticianName) {
+  const targetName = canonicalSenderAliasName(beauticianName);
+  if (!targetName) return null;
+  for (const [key, aliasName] of senderNameAliases.entries()) {
+    if (!isFeishuOpenId(key)) continue;
+    if (canonicalSenderAliasName(aliasName) !== targetName) continue;
+    return {
+      id: key,
+      idType: 'open_id',
+      name: targetName,
+      hasRealName: true,
+    };
+  }
+  return null;
+}
+
+async function findMentionSenderInLogs(beauticianName) {
+  const targetName = canonicalSenderAliasName(beauticianName);
+  if (!targetName) return null;
+
+  let raw = '';
+  try {
+    raw = await readFile(feishuAiCoachLogFilePath, 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.warn(`读取机器人日志用于反查 @ 对象失败：${error.message || error}`);
+    }
+    return null;
+  }
+
+  const tail = raw.length > 3_000_000 ? raw.slice(raw.length - 3_000_000) : raw;
+  const matches = [...tail.matchAll(/发送人：([^()\n\r]+?)\s*\((ou_[A-Za-z0-9_-]{8,})\)/g)];
+  for (const match of matches.reverse()) {
+    const rawName = match[1].trim();
+    const aliasName = senderNameAliases.get(rawName) || rawName;
+    if (canonicalSenderAliasName(aliasName) !== targetName) continue;
+    return {
+      id: match[2],
+      idType: 'open_id',
+      name: targetName,
+      hasRealName: true,
+    };
+  }
+  return null;
+}
+
+async function resolveBeauticianMentionSender(beauticianName) {
+  const canonicalName = canonicalBeauticianName(beauticianName);
+  if (!canonicalName) return null;
+  return mentionSenderFromAlias(canonicalName) || await findMentionSenderInLogs(canonicalName);
+}
+
 async function getMessageItem(messageId) {
   const resp = await client.im.v1.message.get({
     path: { message_id: messageId },
@@ -556,6 +1104,20 @@ function normalizeFetchedMessage(item) {
   };
 }
 
+function messageTypeOf(message) {
+  return message?.message_type || message?.messageType || message?.msg_type || '';
+}
+
+function rawMessageContentOf(message) {
+  const raw = message?.content ?? message?.body?.content ?? '';
+  return typeof raw === 'string' ? raw : JSON.stringify(raw || {});
+}
+
+function messageContentOf(message, fallback = {}) {
+  const raw = message?.content ?? message?.body?.content;
+  return parseJson(raw, fallback);
+}
+
 function chatIdOf(message) {
   return message?.chat_id || message?.chatId || '';
 }
@@ -570,7 +1132,7 @@ function messageTimeSeconds(message) {
 }
 
 function collectReferencedMessageIds(message) {
-  const content = parseJson(message?.content, {});
+  const content = messageContentOf(message, {});
   const candidates = [
     message?.parent_id,
     message?.parentId,
@@ -621,6 +1183,73 @@ function isForceProcessCommand(text) {
   return ['重新处理', '重新转写', '重跑'].some((keyword) => normalized.includes(keyword));
 }
 
+function isAnalysisOnlyProcessCommand(text) {
+  const normalized = String(text || '')
+    .replace(/<at\b[^>]*>.*?<\/at>/g, '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  return ['重新分析', '重新总结', '只分析', '仅分析', '只重新分析', '只重新总结']
+    .some((keyword) => normalized.includes(keyword));
+}
+
+function normalizeAnalysisType(type) {
+  const key = String(type || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!key) return '';
+  if ([
+    ANALYSIS_TYPE_SERVICE,
+    'service',
+    'customer_service',
+    'beauty_service',
+    'beautician_service',
+    '服务录音',
+    '客户录音',
+    '服务客户录音',
+    '美容服务',
+  ].includes(key)) {
+    return ANALYSIS_TYPE_SERVICE;
+  }
+  if ([
+    ANALYSIS_TYPE_DAILY_REVIEW,
+    'daily',
+    'review',
+    'daily_summary',
+    'day_review',
+    '晚总结',
+    '日总结',
+    '当日复盘',
+    '当日复盘总结',
+    '复盘总结',
+  ].includes(key)) {
+    return ANALYSIS_TYPE_DAILY_REVIEW;
+  }
+  if (key === ANALYSIS_TYPE_MIXED || key === '混合' || key === 'mixed_recording') return ANALYSIS_TYPE_MIXED;
+  if (key === ANALYSIS_TYPE_UNKNOWN || key === '无法判断' || key === 'unknown_recording') return ANALYSIS_TYPE_UNKNOWN;
+  return '';
+}
+
+function formatAnalysisTypeLabel(type) {
+  const normalized = normalizeAnalysisType(type);
+  if (normalized === ANALYSIS_TYPE_DAILY_REVIEW) return '晚总结录音';
+  if (normalized === ANALYSIS_TYPE_SERVICE) return '服务客户录音';
+  if (normalized === ANALYSIS_TYPE_MIXED) return '混合录音';
+  return '未知类型录音';
+}
+
+function parseManualAnalysisTypeOverride(text) {
+  const normalized = String(cleanCommandText(text) || '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  if (!normalized) return '';
+
+  if (/(按|用|作为|当成|走)?(晚总结|日总结|当日复盘|每日复盘|复盘总结|晚复盘|工作复盘)(录音|文稿|文字记录|逐字稿|处理|分析)?/.test(normalized)) {
+    return ANALYSIS_TYPE_DAILY_REVIEW;
+  }
+  if (/(按|用|作为|当成|走)?(服务录音|客户录音|服务客户|客户交谈|美容服务|服务分析)(录音|文稿|文字记录|逐字稿|处理|分析)?/.test(normalized)) {
+    return ANALYSIS_TYPE_SERVICE;
+  }
+  return '';
+}
+
 function parseBatchSelectionCommand(text) {
   const normalized = String(text || '')
     .replace(/<at\b[^>]*>.*?<\/at>/g, '')
@@ -636,14 +1265,16 @@ function parseBatchSelectionCommand(text) {
   if (/(查看|看看|列表|清单|有哪些)/.test(normalized) && /(批量|清单|选择|选中|待处理)/.test(normalized)) {
     return { action: 'list' };
   }
+  const analysisTypeOverride = parseManualAnalysisTypeOverride(text);
+
   if (/(开始|执行|处理|跑|提交)/.test(normalized) && /(清单|选中|选择|指定|待处理)/.test(normalized)) {
-    return { action: 'start', force: isForceProcessCommand(text) };
+    return { action: 'start', force: isForceProcessCommand(text), analysisTypeOverride };
   }
   if (/(移出|删除|去掉|取消选中|不处理)/.test(normalized) && /(批量|清单|选择|选中|待处理|这条)/.test(normalized)) {
     return { action: 'remove' };
   }
   if (/(加入|添加|选中|选择|标记|放入)/.test(normalized) && /(批量|清单|待处理|这条|指定)/.test(normalized)) {
-    return { action: 'add' };
+    return { action: 'add', analysisTypeOverride };
   }
 
   return null;
@@ -658,6 +1289,35 @@ function cleanCommandText(text) {
     .replace(/<at\b[^>]*>.*?<\/at>/g, '')
     .replace(/ai\s*coach/ig, '')
     .trim();
+}
+
+function messageMentionsAiCoach(message, rawText = '') {
+  const content = messageContentOf(message, {});
+  const directText = String(rawText || content.text || '');
+  if (/<at\b[^>]*>[^<]*(?:ai\s*coach|ai\s*教练|AI\s*Coach|AI\s*教练)[^<]*<\/at>/i.test(directText)) {
+    return true;
+  }
+
+  const mentionLists = [
+    content.mentions,
+    content.mention,
+    content.at_infos,
+    content.atInfos,
+    message?.mentions,
+    message?.mention,
+  ].filter(Array.isArray);
+
+  return mentionLists.flat().some((mention) => {
+    const label = [
+      mention?.name,
+      mention?.text,
+      mention?.display_name,
+      mention?.displayName,
+      mention?.tenant_key,
+      mention?.key,
+    ].filter(Boolean).join(' ');
+    return /ai\s*coach|ai\s*教练/i.test(label);
+  });
 }
 
 function formatDateLabel(date) {
@@ -768,6 +1428,7 @@ function parseSenderDateBatchCommand(text) {
     senderQuery,
     limit,
     force: isForceProcessCommand(text),
+    analysisTypeOverride: parseManualAnalysisTypeOverride(text),
   };
 }
 
@@ -791,6 +1452,7 @@ function parseBatchProcessCommand(text) {
     lookbackHours: Math.min(Math.max(requestedHours, 1), 168),
     force: isForceProcessCommand(text),
     sameSenderOnly: /(同一个人|同一人|同发送人|同用户|这个人|该用户|这个用户)/.test(normalized),
+    analysisTypeOverride: parseManualAnalysisTypeOverride(text),
   };
 }
 
@@ -837,14 +1499,14 @@ async function getReferencedProcessableMessage(message, options = {}) {
 
   console.log(
     `手动补处理没有匹配到录音/妙记/文字记录。消息结构：${JSON.stringify({
-      message_id: message?.message_id,
-      message_type: message?.message_type,
-      chat_id: chatIdOf(message),
-      parent_id: message?.parent_id,
-      root_id: message?.root_id,
-      content: parseJson(message?.content, {}),
-    }).slice(0, 1000)}`
-  );
+          message_id: message?.message_id,
+          message_type: messageTypeOf(message),
+          chat_id: chatIdOf(message),
+          parent_id: message?.parent_id,
+          root_id: message?.root_id,
+          content: messageContentOf(message, {}),
+        }).slice(0, 1000)}`
+      );
   return null;
 }
 
@@ -951,7 +1613,10 @@ function setBatchSelection(key, entries) {
 
 function formatBatchSelectionLines(entries, maxLines = 10) {
   return entries.slice(0, maxLines).map((entry, index) => {
-    return `${index + 1}. ${entry.sender?.name || '未知'} - ${entry.label || processableMessageLabel(entry.message, entry.kind)}`;
+    const analysisTypeText = entry.analysisTypeOverride
+      ? `（${formatAnalysisTypeLabel(entry.analysisTypeOverride)}）`
+      : '';
+    return `${index + 1}. ${entry.sender?.name || '未知'} - ${entry.label || processableMessageLabel(entry.message, entry.kind)}${analysisTypeText}`;
   });
 }
 
@@ -994,6 +1659,166 @@ async function restoreBatchSelections() {
       console.error('恢复批量处理清单失败：', error);
     }
   }
+}
+
+function processingAutoCatchupEnabled() {
+  return parseBoolean(PROCESSING_AUTO_CATCHUP_ENABLED, true) && processingAutoCatchupIntervalMs > 0;
+}
+
+async function persistKnownChats() {
+  try {
+    await mkdir(path.dirname(knownChatsStatePath), { recursive: true });
+    const chatIds = [...knownChatCursors.keys()].sort();
+    await writeFile(
+      knownChatsStatePath,
+      `${JSON.stringify({ updatedAt: new Date().toISOString(), chatIds }, null, 2)}\n`,
+      'utf8'
+    );
+  } catch (error) {
+    console.error('保存自动补漏群聊列表失败：', error);
+  }
+}
+
+async function restoreKnownChats() {
+  const cursor = Date.now() - processingAutoCatchupStartupLookbackMs;
+  try {
+    const raw = await readFile(knownChatsStatePath, 'utf8');
+    const state = parseJson(raw, {});
+    const chatIds = Array.isArray(state.chatIds)
+      ? state.chatIds
+      : Object.keys(state.chats || {});
+    for (const chatId of chatIds) {
+      if (!chatId) continue;
+      knownChatCursors.set(String(chatId), cursor);
+    }
+    if (knownChatCursors.size) {
+      console.log(`已恢复自动补漏群聊 ${knownChatCursors.size} 个。`);
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.error('恢复自动补漏群聊列表失败：', error);
+    }
+  }
+}
+
+function rememberChatForAutoCatchup(message) {
+  const chatId = chatIdOf(message);
+  if (!chatId) return;
+  if (!knownChatCursors.has(chatId)) {
+    knownChatCursors.set(chatId, Date.now());
+    void persistKnownChats();
+    console.log(`自动补漏已记录群聊：${chatId}`);
+  }
+}
+
+async function findProcessableMessagesInChatWindow(chatId, startMs, endMs, limit = processingAutoCatchupMaxPerChat) {
+  const startTime = Math.floor(startMs / 1000);
+  const endTime = Math.floor(endMs / 1000);
+  if (!chatId || endTime <= startTime) return [];
+
+  const results = [];
+  const seenIds = new Set();
+  let pageToken = '';
+
+  for (let page = 0; page < 5 && results.length < limit; page += 1) {
+    const params = {
+      container_id_type: 'chat',
+      container_id: chatId,
+      start_time: String(startTime),
+      end_time: String(endTime),
+      sort_type: 'ByCreateTimeAsc',
+      page_size: 50,
+      with_sender_name: true,
+      ...(pageToken ? { page_token: pageToken } : {}),
+    };
+    const resp = await client.im.v1.message.list({ params });
+    const items = resp?.data?.items || [];
+
+    for (const item of items) {
+      const candidate = normalizeFetchedMessage(item);
+      if (!candidate?.message_id || seenIds.has(candidate.message_id)) continue;
+      seenIds.add(candidate.message_id);
+      if (seenMessageIds.has(candidate.message_id)) continue;
+      if (autoCatchupSeenMessageIds.has(candidate.message_id)) continue;
+      if (processingBlockReason(candidate.message_id)) continue;
+
+      const kind = processableMessageKind(candidate);
+      if (!kind) continue;
+
+      const candidateSender = await resolveSenderName(senderFromMessageItem(item), candidate);
+      results.push({
+        message: candidate,
+        sender: candidateSender,
+        kind,
+        label: processableMessageLabel(candidate, kind),
+      });
+      if (results.length >= limit) break;
+    }
+
+    pageToken = resp?.data?.page_token || resp?.data?.next_page_token || resp?.data?.nextPageToken || '';
+    if (!resp?.data?.has_more || !pageToken) break;
+  }
+
+  return results;
+}
+
+async function scanKnownChatsForMissedProcessableMessages() {
+  if (!processingAutoCatchupEnabled() || autoCatchupRunning || !knownChatCursors.size) return;
+  autoCatchupRunning = true;
+  try {
+    const now = Date.now();
+    for (const [chatId, cursorMs] of [...knownChatCursors.entries()]) {
+      const startMs = Math.max(0, Number(cursorMs) || now);
+      if (now - startMs < 1000) continue;
+
+      let matches = [];
+      try {
+        matches = await findProcessableMessagesInChatWindow(
+          chatId,
+          startMs,
+          now,
+          processingAutoCatchupMaxPerChat
+        );
+      } catch (error) {
+        console.warn(`自动补漏扫描群聊失败：${chatId}`, error?.response?.data || error?.message || error);
+        continue;
+      }
+
+      knownChatCursors.set(chatId, now);
+      if (!matches.length) continue;
+
+      console.log(`自动补漏扫描命中 ${matches.length} 条可处理消息，chat_id=${chatId}`);
+      for (const item of matches) {
+        autoCatchupSeenMessageIds.add(item.message.message_id);
+        const result = await enqueueProcessableMessage(item.message, item.sender, item.kind, {
+          sendInitialReply: true,
+          replyOnSkip: false,
+        });
+        seenMessageIds.add(item.message.message_id);
+        if (result?.skipped) {
+          console.log(`自动补漏跳过：${item.message.message_id}，reason=${result.reason}`);
+        } else {
+          console.log(`自动补漏已入队：${item.message.message_id}，类型=${item.kind}，发送人=${item.sender?.name || '未知'}`);
+        }
+      }
+    }
+  } finally {
+    autoCatchupRunning = false;
+  }
+}
+
+function startProcessingAutoCatchup() {
+  if (!processingAutoCatchupEnabled()) return;
+  if (autoCatchupTimer) return;
+  autoCatchupTimer = setInterval(() => {
+    scanKnownChatsForMissedProcessableMessages().catch((error) => {
+      console.error('自动补漏扫描失败：', error);
+    });
+  }, processingAutoCatchupIntervalMs);
+  autoCatchupTimer.unref?.();
+  console.log(
+    `自动补漏扫描：启用，每 ${formatDurationMs(processingAutoCatchupIntervalMs)} 扫描 ${knownChatCursors.size} 个群聊，单群最多 ${processingAutoCatchupMaxPerChat} 条`
+  );
 }
 
 async function findRecentProcessableMessagesBefore(message, options = {}) {
@@ -1158,8 +1983,8 @@ function stemOf(fileName, fallback = '录音') {
 }
 
 function getAttachment(message) {
-  const messageType = message.message_type;
-  const content = parseJson(message.content);
+  const messageType = messageTypeOf(message);
+  const content = messageContentOf(message);
   const fileKey = content.file_key || content.fileKey;
 
   if (!fileKey) return null;
@@ -1187,6 +2012,44 @@ function getAttachment(message) {
       fileKey,
       resourceType: 'file',
       fileName,
+    };
+  }
+
+  return null;
+}
+
+function getAppointmentImageAttachment(message) {
+  const messageType = messageTypeOf(message);
+  const content = messageContentOf(message, {});
+
+  if (messageType === 'image') {
+    const imageKey = content.image_key || content.imageKey;
+    if (!imageKey) return null;
+    return {
+      fileKey: imageKey,
+      resourceType: 'image',
+      fileName: buildImageDownloadName(message.message_id, messageType, content),
+    };
+  }
+
+  if (messageType === 'file') {
+    const fileKey = content.file_key || content.fileKey;
+    const fileName = content.file_name || content.name || buildImageDownloadName(message.message_id, messageType, content);
+    if (!fileKey || !hasSupportedImageExtension(fileName)) return null;
+    return {
+      fileKey,
+      resourceType: 'file',
+      fileName: sanitizeFileName(fileName),
+    };
+  }
+
+  if (messageType === 'post') {
+    const imageKey = findFirstImageKeyInMessageContent(content);
+    if (!imageKey) return null;
+    return {
+      fileKey: imageKey,
+      resourceType: 'image',
+      fileName: buildImageDownloadName(message.message_id, messageType, { ...content, image_key: imageKey }),
     };
   }
 
@@ -1225,6 +2088,36 @@ async function replyText(messageId, text, sender = null) {
   }
 }
 
+async function sendTextToChat(chatId, text, sender = null) {
+  if (!chatId) throw new Error('CHAT_ID_MISSING');
+  const parts = splitMessage(text);
+  const mention = atUser(sender);
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const prefix = parts.length > 1 ? `逐字稿 ${index + 1}/${parts.length}\n\n` : '';
+    const mentionPrefix = mention ? `${mention} ` : '';
+    await client.im.v1.message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: chatId,
+        msg_type: 'text',
+        content: JSON.stringify({ text: `${mentionPrefix}${prefix}${parts[index]}` }),
+      },
+    });
+  }
+}
+
+async function replyTextOrSendToChat(message, text, sender = null) {
+  try {
+    await replyText(message.message_id, text, sender);
+  } catch (error) {
+    if (!isFeishuMessageWithdrawnError(error)) throw error;
+    const chatId = chatIdOf(message);
+    console.warn(`原消息已撤回，改为直接发送文本到群：${message.message_id} -> ${chatId || 'no-chat'}`);
+    await sendTextToChat(chatId, text, sender);
+  }
+}
+
 function feishuErrorPayload(error) {
   return error?.response?.data || error?.data || null;
 }
@@ -1233,24 +2126,281 @@ function isFeishuMessageWithdrawnError(error) {
   return Number(feishuErrorPayload(error)?.code) === 230011;
 }
 
+function summarizeHttpError(error) {
+  const payload = error?.response?.data;
+  if (payload && typeof payload === 'object' && typeof payload.pipe !== 'function') {
+    return JSON.stringify(payload).slice(0, 500);
+  }
+  const code = error?.code ? `${error.code}: ` : '';
+  return `${code}${error?.message || String(error)}`.slice(0, 500);
+}
+
+async function getFeishuTenantAccessToken() {
+  if (feishuTenantTokenCache?.accessToken && Date.now() < feishuTenantTokenCache.expiresAt) {
+    return feishuTenantTokenCache.accessToken;
+  }
+
+  const resp = await axios.post(
+    feishuOpenApiUrl('/open-apis/auth/v3/tenant_access_token/internal'),
+    {
+      app_id: FEISHU_APP_ID,
+      app_secret: FEISHU_APP_SECRET,
+    },
+    {
+      timeout: 15_000,
+      validateStatus: () => true,
+    }
+  );
+  const data = resp.data || {};
+  if (resp.status < 200 || resp.status >= 300 || Number(data.code || 0) !== 0 || !data.tenant_access_token) {
+    throw new Error(`飞书 tenant_access_token 获取失败：HTTP ${resp.status} ${JSON.stringify(data).slice(0, 500)}`);
+  }
+
+  const expireSeconds = parseInteger(data.expire, 7200);
+  feishuTenantTokenCache = {
+    accessToken: data.tenant_access_token,
+    expiresAt: Date.now() + Math.max(60, expireSeconds - 300) * 1000,
+  };
+  return feishuTenantTokenCache.accessToken;
+}
+
+function expectedMessageResourceSize(message) {
+  const content = messageContentOf(message, {});
+  const size = Number(
+    content.size
+      || content.file_size
+      || content.fileSize
+      || content.file_size_bytes
+      || 0
+  );
+  return Number.isFinite(size) && size > 0 ? size : 0;
+}
+
+async function downloadMessageResourceHttp(message, attachment, filePath, attempt) {
+  const token = await getFeishuTenantAccessToken();
+  const tmpPath = `${filePath}.download-${process.pid}-${Date.now()}-${attempt}.tmp`;
+  const url = feishuOpenApiUrl(
+    `/open-apis/im/v1/messages/${encodeURIComponent(message.message_id)}/resources/${encodeURIComponent(attachment.fileKey)}`
+  );
+
+  try {
+    const resp = await axios.get(url, {
+      params: { type: attachment.resourceType },
+      headers: { Authorization: `Bearer ${token}` },
+      responseType: 'stream',
+      timeout: feishuFileDownloadTimeoutMs,
+      maxContentLength: Infinity,
+      maxBodyLength: Infinity,
+    });
+
+    await pipeline(resp.data, createWriteStream(tmpPath));
+
+    const expectedSize = expectedMessageResourceSize(message);
+    if (expectedSize > 0) {
+      const tmpStat = await stat(tmpPath);
+      if (tmpStat.size !== expectedSize) {
+        throw new Error(`下载文件大小不完整：${tmpStat.size}/${expectedSize}`);
+      }
+    }
+
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+function parseHttpContentRange(value) {
+  const match = String(value || '').match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === '*' ? 0 : Number(match[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null;
+  if (total && (!Number.isSafeInteger(total) || total <= end)) return null;
+  return { start, end, total };
+}
+
+async function streamPreview(stream, maxBytes = 1000) {
+  const chunks = [];
+  let total = 0;
+  try {
+    for await (const chunk of stream) {
+      const body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(body);
+      total += body.length;
+      if (total >= maxBytes) break;
+    }
+  } catch {
+    return '';
+  }
+  return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8');
+}
+
+function shouldTryMessageResourceRangeDownload(error) {
+  const status = Number(error?.response?.status || error?.httpStatus || 0);
+  return status === 400 || status === 413;
+}
+
+async function downloadMessageResourceHttpRange(message, attachment, filePath, attempt) {
+  const token = await getFeishuTenantAccessToken();
+  const tmpPath = `${filePath}.range-download-${process.pid}-${Date.now()}-${attempt}.tmp`;
+  const url = feishuOpenApiUrl(
+    `/open-apis/im/v1/messages/${encodeURIComponent(message.message_id)}/resources/${encodeURIComponent(attachment.fileKey)}`
+  );
+  let offset = 0;
+  let totalSize = 0;
+  let part = 0;
+
+  try {
+    await unlink(tmpPath).catch(() => {});
+    while (true) {
+      const end = offset + feishuFileDownloadRangeBlockBytes - 1;
+      part += 1;
+      const rangeHeader = `bytes=${offset}-${end}`;
+      const partTmpPath = `${tmpPath}.part-${part}.tmp`;
+      let partResult = null;
+      for (let partAttempt = 1; partAttempt <= feishuFileDownloadMaxAttempts; partAttempt += 1) {
+        try {
+          await unlink(partTmpPath).catch(() => {});
+          const resp = await axios.get(url, {
+            params: { type: attachment.resourceType },
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Range: rangeHeader,
+            },
+            responseType: 'stream',
+            timeout: feishuFileDownloadTimeoutMs,
+            maxContentLength: Infinity,
+            maxBodyLength: Infinity,
+            validateStatus: () => true,
+          });
+
+          if (resp.status < 200 || resp.status >= 300) {
+            const preview = await streamPreview(resp.data);
+            throw new Error(`HTTP ${resp.status} ${preview.slice(0, 500)}`);
+          }
+
+          if (resp.status === 200 && offset === 0) {
+            await pipeline(resp.data, createWriteStream(partTmpPath, { flags: 'w' }));
+            partResult = { status: 200, range: null };
+            break;
+          }
+
+          if (resp.status !== 206) {
+            await streamPreview(resp.data);
+            throw new Error(`HTTP ${resp.status}，飞书没有返回分片内容。`);
+          }
+
+          const range = parseHttpContentRange(resp.headers['content-range']);
+          if (!range || range.start !== offset) {
+            await streamPreview(resp.data);
+            throw new Error(`飞书分片范围异常：请求 ${rangeHeader}，返回 ${resp.headers['content-range'] || '无 Content-Range'}`);
+          }
+
+          await pipeline(resp.data, createWriteStream(partTmpPath, { flags: 'w' }));
+          partResult = { status: 206, range };
+          break;
+        } catch (error) {
+          await unlink(partTmpPath).catch(() => {});
+          if (partAttempt >= feishuFileDownloadMaxAttempts) throw error;
+          console.warn(
+            `飞书文件分片 ${part} 下载失败，重试当前片 ${partAttempt}/${feishuFileDownloadMaxAttempts}：${summarizeHttpError(error)}`
+          );
+          await sleep(Math.min(20_000, partAttempt * 2_000));
+        }
+      }
+
+      if (partResult?.status === 200 && offset === 0) {
+        await rename(partTmpPath, tmpPath);
+        totalSize = (await stat(tmpPath)).size;
+        break;
+      }
+
+      const range = partResult?.range;
+      if (!range) throw new Error(`飞书分片下载没有返回范围信息：${rangeHeader}`);
+      totalSize = range.total || totalSize;
+      await pipeline(createReadStream(partTmpPath), createWriteStream(tmpPath, { flags: offset === 0 ? 'w' : 'a' }));
+      await unlink(partTmpPath).catch(() => {});
+      offset = range.end + 1;
+      console.log(`飞书文件分片下载完成：${part}，${totalSize ? `${Math.min(offset, totalSize)}/${totalSize}` : offset} bytes`);
+
+      if (totalSize > 0 && offset >= totalSize) break;
+      if (part > 2000) {
+        throw new Error('飞书文件分片下载超过 2000 片，已停止。');
+      }
+    }
+
+    const tmpStat = await stat(tmpPath);
+    const expectedSize = expectedMessageResourceSize(message) || totalSize;
+    if (expectedSize > 0 && tmpStat.size !== expectedSize) {
+      throw new Error(`分片下载文件大小不完整：${tmpStat.size}/${expectedSize}`);
+    }
+
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
 async function downloadMessageResource(message, attachment, sender) {
   await mkdir(downloadsDir, { recursive: true });
-  const senderName = safeNamePart(sender?.name);
+  const recordingNameMeta = extractRecordingNameMetadata(stemOf(attachment.fileName), messageDate(message));
+  const senderName = safeNamePart(recordingNameMeta.beauticianName || sender?.name);
   const timestamp = formatFileTimestamp(messageDate(message));
-  const fileName = `${timestamp}-${senderName}-${attachment.fileName}`;
+  const attachmentStem = stemOf(attachment.fileName);
+  const attachmentStartsWithSender = new RegExp(`^${escapeRegExpText(senderName)}[\\s._-]+`, 'i').test(attachmentStem);
+  const fileName = attachmentStartsWithSender
+    ? `${timestamp}-${attachment.fileName}`
+    : `${timestamp}-${senderName}-${attachment.fileName}`;
   const filePath = path.join(downloadsDir, sanitizeFileName(fileName));
 
-  const resp = await client.im.v1.messageResource.get({
-    path: {
-      message_id: message.message_id,
-      file_key: attachment.fileKey,
-    },
-    params: {
-      type: attachment.resourceType,
-    },
-  });
+  try {
+    const existingStat = await stat(filePath);
+    if (existingStat.size > 0) {
+      console.log(`复用已下载录音文件：${filePath}，大小 ${existingStat.size} bytes`);
+      return filePath;
+    }
+  } catch {
+    // Continue to download when the target file does not exist yet.
+  }
 
-  await resp.writeFile(filePath);
+  for (let attempt = 1; attempt <= feishuFileDownloadMaxAttempts; attempt += 1) {
+    try {
+      await downloadMessageResourceHttp(message, attachment, filePath, attempt);
+      return filePath;
+    } catch (error) {
+      const detail = summarizeHttpError(error);
+      if (shouldTryMessageResourceRangeDownload(error)) {
+        console.warn(
+          `飞书文件全量下载受限：${message.message_id}，第 ${attempt}/${feishuFileDownloadMaxAttempts} 次，改用分片下载，${detail}`
+        );
+        try {
+          await downloadMessageResourceHttpRange(message, attachment, filePath, attempt);
+          return filePath;
+        } catch (rangeError) {
+          const rangeDetail = summarizeHttpError(rangeError);
+          console.warn(
+            `飞书文件分片下载失败：${message.message_id}，第 ${attempt}/${feishuFileDownloadMaxAttempts} 次，${rangeDetail}`
+          );
+          if (attempt >= feishuFileDownloadMaxAttempts) {
+            throw new Error(`飞书文件分片下载失败，已重试 ${feishuFileDownloadMaxAttempts} 次：${rangeDetail}`);
+          }
+          await sleep(Math.min(30_000, attempt * 3_000));
+          continue;
+        }
+      }
+      console.warn(
+        `飞书文件下载失败：${message.message_id}，第 ${attempt}/${feishuFileDownloadMaxAttempts} 次，${detail}`
+      );
+      if (attempt >= feishuFileDownloadMaxAttempts) {
+        throw new Error(`飞书文件下载失败，已重试 ${feishuFileDownloadMaxAttempts} 次：${detail}`);
+      }
+      await sleep(Math.min(30_000, attempt * 3_000));
+    }
+  }
+
   return filePath;
 }
 
@@ -1335,6 +2485,13 @@ function runCommand(command, args, label, options = {}) {
     child.stderr.on('data', (data) => {
       stderr += data.toString();
     });
+    child.stdin.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      child.kill('SIGTERM');
+      reject(new Error(`${label}输入失败：${error?.message || error}`));
+    });
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
@@ -1385,6 +2542,13 @@ function runCommandWithInput(command, args, label, options = {}) {
     child.stderr.on('data', (data) => {
       stderr += data.toString();
     });
+    child.stdin.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      child.kill('SIGTERM');
+      reject(new Error(`${label}输入失败：${error?.message || error}`));
+    });
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
@@ -1402,10 +2566,18 @@ function runCommandWithInput(command, args, label, options = {}) {
       reject(new Error(`${label}失败，退出码 ${code}。\n${stderr || stdout}`));
     });
 
-    if (options.input) {
-      child.stdin.write(options.input);
+    try {
+      if (options.input) {
+        child.stdin.write(options.input);
+      }
+      child.stdin.end();
+    } catch (error) {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      child.kill('SIGTERM');
+      reject(new Error(`${label}输入失败：${error?.message || error}`));
     }
-    child.stdin.end();
   });
 }
 
@@ -1969,25 +3141,35 @@ async function uploadFeishuMinutesWebBlocks(filePath, fileSize, uploadId, option
       url.searchParams.set('checksum', String(checksum));
 
       let resp;
-      try {
-        resp = await axios.post(url.href, body, {
-          headers: {
-            ...feishuMinutesWebHeaders(),
-            'content-type': 'application/octet-stream',
-          },
-          maxBodyLength: Infinity,
-          maxContentLength: Infinity,
-          signal: options.signal,
-          validateStatus: () => true,
-        });
-      } catch (error) {
-        if (options.signal?.aborted && typeof options.createAbortError === 'function') {
-          throw options.createAbortError();
+      for (let attempt = 1; attempt <= feishuMinutesWebUploadBlockMaxAttempts; attempt += 1) {
+        try {
+          resp = await axios.post(url.href, body, {
+            headers: {
+              ...feishuMinutesWebHeaders(),
+              'content-type': 'application/octet-stream',
+            },
+            timeout: feishuMinutesWebUploadBlockTimeoutMs,
+            maxBodyLength: Infinity,
+            maxContentLength: Infinity,
+            signal: options.signal,
+            validateStatus: () => true,
+          });
+          if (resp.status < 200 || resp.status >= 300 || (resp.data && Number(resp.data.code || 0) !== 0)) {
+            throw new Error(`HTTP ${resp.status} ${JSON.stringify(resp.data).slice(0, 500)}`);
+          }
+          break;
+        } catch (error) {
+          if (options.signal?.aborted && typeof options.createAbortError === 'function') {
+            throw options.createAbortError();
+          }
+          if (attempt >= feishuMinutesWebUploadBlockMaxAttempts) {
+            throw new Error(`飞书妙记网页上传分片 ${seq + 1}/${blockNum} 失败：${summarizeHttpError(error)}`);
+          }
+          console.warn(
+            `飞书妙记网页上传分片 ${seq + 1}/${blockNum} 失败，重试 ${attempt}/${feishuMinutesWebUploadBlockMaxAttempts}：${summarizeHttpError(error)}`
+          );
+          await sleep(Math.min(20_000, attempt * 2_000));
         }
-        throw error;
-      }
-      if (resp.status < 200 || resp.status >= 300 || (resp.data && Number(resp.data.code || 0) !== 0)) {
-        throw new Error(`飞书妙记网页上传分片 ${seq + 1}/${blockNum} 失败：HTTP ${resp.status} ${JSON.stringify(resp.data).slice(0, 500)}`);
       }
       console.log(`飞书妙记网页上传分片完成：${seq + 1}/${blockNum}`);
     }
@@ -2099,9 +3281,10 @@ function safeDecodeURIComponent(value) {
 }
 
 function extractFeishuMinuteShare(message) {
-  const content = parseJson(message?.content, {});
+  const content = messageContentOf(message, {});
+  const rawContent = rawMessageContentOf(message);
   const rawValues = [
-    message?.content || '',
+    rawContent,
     ...collectDeepStrings(content),
   ];
   const rawText = [
@@ -2131,9 +3314,10 @@ function extractFeishuMinuteShare(message) {
 }
 
 function extractFeishuTranscriptDocument(message) {
-  const content = parseJson(message?.content, {});
+  const content = messageContentOf(message, {});
+  const rawContent = rawMessageContentOf(message);
   const rawValues = [
-    message?.content || '',
+    rawContent,
     ...collectDeepStrings(content),
   ];
   const rawText = [
@@ -2332,6 +3516,44 @@ async function pollFeishuMinuteArtifacts(minuteToken, token, messageId = '', opt
   throw new Error(`飞书妙记生成超时：${minuteToken}${lastResult ? `，最后结果：${JSON.stringify(lastResult)}` : ''}`);
 }
 
+async function resumeExistingFeishuMinutesUpload(filePath, outputDir, messageId, fileStat, options = {}) {
+  const uploadPath = path.join(outputDir, 'feishu_minutes_web_upload.json');
+  const savedUpload = parseJson(await readFileIfExists(uploadPath, 'utf8'), null);
+  const minuteToken = String(savedUpload?.minute_token || savedUpload?.object_token || '').trim();
+  if (!minuteToken || Number(savedUpload?.file_size || 0) !== Number(fileStat.size || 0)) return null;
+
+  const token = await getFeishuMinutesUserAccessToken();
+  console.log(`消息 ${messageId} 复用已上传的飞书妙记：${minuteToken}，跳过重复上传。`);
+  const detail = await pollFeishuMinuteArtifacts(minuteToken, token, messageId, options);
+  await writeFile(path.join(outputDir, 'feishu_minutes_artifacts.json'), JSON.stringify(detail, null, 2), 'utf8');
+
+  const transcriptText = String(detail.artifacts?.transcript || '').trim();
+  if (!transcriptText) return null;
+  const segments = parseFeishuTranscriptSegments(transcriptText);
+  const rawPayload = {
+    created_at: new Date().toISOString(),
+    engine: 'feishu minutes resumed upload',
+    input_file: filePath,
+    minute_upload: savedUpload,
+    minute: detail.minute,
+    artifacts: detail.artifacts,
+    segments,
+    raw_asr: {
+      duration: segments.length ? Math.max(...segments.map((segment) => Number(segment.end) || 0)) : 0,
+      transcript: transcriptText,
+    },
+  };
+  const rawJsonPath = path.join(outputDir, 'transcript_raw.json');
+  await writeFile(rawJsonPath, JSON.stringify(rawPayload, null, 2), 'utf8');
+  await writeFile(path.join(outputDir, 'transcript.txt'), `${transcriptText}\n`, 'utf8');
+
+  return {
+    text: `${transcriptText}\n`,
+    outputDir,
+    rawJsonPath,
+  };
+}
+
 async function transcribeAudioFeishuMinutes(filePath, messageId, options = {}) {
   requireFeishuMinutesConfig();
   const taskContext = options.taskContext;
@@ -2341,6 +3563,8 @@ async function transcribeAudioFeishuMinutes(filePath, messageId, options = {}) {
   throwIfProcessingTaskExpired(taskContext, 'feishu_minutes_prepare');
   const token = await getFeishuMinutesUserAccessToken();
   const fileStat = await stat(filePath);
+  const resumed = await resumeExistingFeishuMinutesUpload(filePath, outputDir, messageId, fileStat, { taskContext });
+  if (resumed) return resumed;
   let driveUpload = null;
   let minuteUpload = null;
   const useWebUpload = parseBoolean(FEISHU_MINUTES_WEB_UPLOAD_ENABLED, true)
@@ -3158,18 +4382,36 @@ function messageDate(message) {
   return new Date();
 }
 
-function formatChineseDateTime(date = new Date()) {
-  const parts = new Intl.DateTimeFormat('zh-CN', {
+function getShanghaiDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
-    month: 'long',
+    month: 'numeric',
     day: 'numeric',
+  }).formatToParts(date);
+  const get = (type) => parts.find((part) => part.type === type)?.value || '';
+  return {
+    year: get('year'),
+    month: get('month'),
+    day: get('day'),
+  };
+}
+
+function formatChineseDateTime(date = new Date()) {
+  const dateParts = getShanghaiDateParts(date);
+  const timeParts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
     hour: 'numeric',
     minute: '2-digit',
     hour12: true,
   }).formatToParts(date);
-  const get = (type) => parts.find((part) => part.type === type)?.value || '';
-  return `${get('year')}年${get('month')}${get('day')}日 ${get('dayPeriod')} ${get('hour')}:${get('minute')}`;
+  const get = (type) => timeParts.find((part) => part.type === type)?.value || '';
+  return `${dateParts.year}年${dateParts.month}月${dateParts.day}日 ${get('dayPeriod')} ${get('hour')}:${get('minute')}`;
+}
+
+function formatChineseDate(date = new Date()) {
+  const parts = getShanghaiDateParts(date);
+  return `${parts.year}年${parts.month}月${parts.day}日`;
 }
 
 function formatFileTimestamp(date = new Date()) {
@@ -3422,14 +4664,42 @@ async function archiveRawMaterial(audioPath, transcriptPath, date, senderName, o
   };
 }
 
+function createRawMaterialArchivePromise({
+  audioPath,
+  transcriptPath,
+  audioDate,
+  senderName,
+  originalStem,
+}) {
+  return archiveRawMaterial(
+    audioPath,
+    transcriptPath,
+    audioDate,
+    senderName,
+    originalStem,
+    { sync: false }
+  )
+    .then((result) => {
+      if (result?.targetDir) {
+        console.log(`逐字稿已复制到 GitHub 工程目录：${result.targetDir}`);
+      }
+      return result;
+    })
+    .catch((error) => {
+      console.error('复制逐字稿到 GitHub 工程目录失败：', error);
+      return { error };
+    });
+}
+
 function serviceAnalysisEnabled() {
   return parseBoolean(AI_ANALYSIS_ENABLED, true);
 }
 
-function experimentsDailyDir(date) {
+function experimentsDailyDir(date, analysisProfile = analysisProfileForType()) {
+  const profile = analysisProfile || analysisProfileForType();
   return path.join(
     SERVICE_ANALYSIS_EXPERIMENTS_DIR,
-    `${formatCompactDate(date)}${SERVICE_ANALYSIS_DAILY_DIR_SUFFIX}`
+    `${formatCompactDate(date)}${profile.dailyDirSuffix}`
   );
 }
 
@@ -3453,8 +4723,336 @@ function profileUpdateEnabled() {
   return parseBoolean(PROFILE_UPDATE_ENABLED, true) && serviceAnalysisEnabled();
 }
 
+function customerProfileV3Enabled() {
+  return parseBoolean(CUSTOMER_PROFILE_V3_ENABLED, true) && serviceAnalysisEnabled();
+}
+
 function xiaomianAoEnabled() {
   return parseBoolean(XIAOMIAN_AO_ENABLED, true);
+}
+
+function recordingTypeDetectionEnabled() {
+  return parseBoolean(RECORDING_TYPE_DETECTION_ENABLED, true);
+}
+
+function analysisProfileForType(type = ANALYSIS_TYPE_SERVICE) {
+  const normalized = normalizeAnalysisType(type);
+  if (normalized === ANALYSIS_TYPE_DAILY_REVIEW) {
+    return {
+      type: ANALYSIS_TYPE_DAILY_REVIEW,
+      label: '晚总结录音',
+      promptPath: DAILY_REVIEW_PROMPT_PATH,
+      dailyDirSuffix: DAILY_REVIEW_DAILY_DIR_SUFFIX,
+      reportFileSuffix: DAILY_REVIEW_REPORT_FILE_SUFFIX,
+      outputDirName: 'daily_review',
+      filePrefix: 'daily_review',
+      materialLabel: '当日复盘总结报告',
+    };
+  }
+
+  return {
+    type: ANALYSIS_TYPE_SERVICE,
+    label: '服务客户录音',
+    promptPath: SERVICE_ANALYSIS_PROMPT_PATH,
+    dailyDirSuffix: SERVICE_ANALYSIS_DAILY_DIR_SUFFIX,
+    reportFileSuffix: SERVICE_ANALYSIS_REPORT_FILE_SUFFIX,
+    outputDirName: 'service_analysis',
+    filePrefix: 'service_analysis',
+    materialLabel: '美容师服务分析报告',
+  };
+}
+
+function keywordOccurrences(text, keyword) {
+  const source = String(text || '');
+  const target = String(keyword || '');
+  if (!source || !target) return 0;
+  let count = 0;
+  let index = 0;
+  while (index >= 0) {
+    index = source.indexOf(target, index);
+    if (index < 0) break;
+    count += 1;
+    index += Math.max(1, target.length);
+  }
+  return count;
+}
+
+function scoreRecordingTypeKeywords(text, weightedKeywords) {
+  const compact = String(text || '').replace(/\s+/g, '');
+  let score = 0;
+  const evidence = [];
+  for (const item of weightedKeywords) {
+    const keyword = item.keyword || item;
+    const weight = Number(item.weight || 1);
+    const occurrences = keywordOccurrences(compact, keyword);
+    if (!occurrences) continue;
+    score += Math.min(occurrences, 3) * weight;
+    evidence.push(keyword);
+  }
+  return {
+    score,
+    evidence: evidence.slice(0, 12),
+  };
+}
+
+function classifyRecordingTypeByRules(transcriptText) {
+  const dailyKeywords = [
+    { keyword: '三客五项', weight: 6 },
+    { keyword: '晚总结', weight: 6 },
+    { keyword: '日总结', weight: 5 },
+    { keyword: '当日复盘', weight: 6 },
+    { keyword: '今日目标', weight: 5 },
+    { keyword: '今天目标', weight: 5 },
+    { keyword: '明日目标', weight: 4 },
+    { keyword: '明天目标', weight: 4 },
+    { keyword: '业绩目标', weight: 4 },
+    { keyword: '目标达成', weight: 4 },
+    { keyword: '邀约', weight: 3 },
+    { keyword: '沉睡客', weight: 4 },
+    { keyword: '铺垫', weight: 3 },
+    { keyword: '上卡', weight: 3 },
+    { keyword: '成交', weight: 2 },
+    { keyword: '充值', weight: 2 },
+    { keyword: '人次', weight: 3 },
+    { keyword: '项次', weight: 3 },
+    { keyword: '明天安排', weight: 4 },
+    { keyword: '明日安排', weight: 4 },
+    { keyword: '今天做得好的', weight: 4 },
+    { keyword: '需要提升', weight: 3 },
+    { keyword: '复盘', weight: 2 },
+  ];
+  const serviceKeywords = [
+    { keyword: '力度可以', weight: 5 },
+    { keyword: '力度', weight: 2 },
+    { keyword: '酸痛', weight: 3 },
+    { keyword: '舒服', weight: 2 },
+    { keyword: '趴着', weight: 4 },
+    { keyword: '平躺', weight: 4 },
+    { keyword: '侧躺', weight: 4 },
+    { keyword: '换衣服', weight: 5 },
+    { keyword: '洗脸', weight: 3 },
+    { keyword: '敷膜', weight: 4 },
+    { keyword: '照灯', weight: 3 },
+    { keyword: '肩颈', weight: 3 },
+    { keyword: '腰背', weight: 3 },
+    { keyword: '给你做', weight: 4 },
+    { keyword: '给您做', weight: 4 },
+    { keyword: '下次过来', weight: 4 },
+    { keyword: '下次来', weight: 3 },
+    { keyword: '反预约', weight: 5 },
+    { keyword: '项目', weight: 2 },
+    { keyword: '护理', weight: 2 },
+    { keyword: '水温', weight: 4 },
+    { keyword: '贵重物品', weight: 5 },
+  ];
+
+  const daily = scoreRecordingTypeKeywords(transcriptText, dailyKeywords);
+  const service = scoreRecordingTypeKeywords(transcriptText, serviceKeywords);
+  const total = daily.score + service.score;
+  if (!total) {
+    return {
+      type: ANALYSIS_TYPE_UNKNOWN,
+      confidence: 0.2,
+      source: 'rules',
+      scores: { daily_review: daily.score, service_conversation: service.score },
+      evidence: { daily_review: daily.evidence, service_conversation: service.evidence },
+      reason: '未命中足够明显的录音类型特征词。',
+    };
+  }
+
+  const dailyDominant = daily.score > service.score;
+  const dominant = dailyDominant ? daily : service;
+  const other = dailyDominant ? service : daily;
+  const gap = dominant.score - other.score;
+  if (daily.score >= 7 && service.score >= 7 && gap <= 3) {
+    return {
+      type: ANALYSIS_TYPE_MIXED,
+      confidence: 0.62,
+      source: 'rules',
+      scores: { daily_review: daily.score, service_conversation: service.score },
+      evidence: { daily_review: daily.evidence, service_conversation: service.evidence },
+      reason: '同时命中晚总结和服务客户录音特征，规则无法稳定二选一。',
+    };
+  }
+
+  const type = dailyDominant ? ANALYSIS_TYPE_DAILY_REVIEW : ANALYSIS_TYPE_SERVICE;
+  const confidence = Math.min(
+    0.98,
+    0.52 + (gap / Math.max(total, 1)) * 0.38 + Math.min(dominant.score, 20) * 0.004
+  );
+  return {
+    type,
+    confidence: Number(confidence.toFixed(2)),
+    source: 'rules',
+    scores: { daily_review: daily.score, service_conversation: service.score },
+    evidence: { daily_review: daily.evidence, service_conversation: service.evidence },
+    reason: `${formatAnalysisTypeLabel(type)}特征更明显。`,
+  };
+}
+
+function normalizeRecordingTypeAiResult(json) {
+  const type = normalizeAnalysisType(json?.type || json?.recording_type || json?.analysis_type)
+    || ANALYSIS_TYPE_UNKNOWN;
+  const confidence = Math.min(Math.max(parseNumber(json?.confidence, 0), 0), 1);
+  const signals = Array.isArray(json?.signals) ? json.signals.map((item) => String(item)).filter(Boolean).slice(0, 10) : [];
+  return {
+    type,
+    confidence,
+    source: 'codex',
+    reason: String(json?.reason || '').trim(),
+    signals,
+  };
+}
+
+function buildRecordingTypeDetectionInput(promptText, transcriptText, meta, ruleResult) {
+  return [
+    '请根据下面的「录音类型识别 Prompt」判断逐字稿应该使用哪类分析模板。',
+    '',
+    '只输出 JSON，不要输出 Markdown 代码围栏。',
+    'JSON 格式：',
+    '{"type":"service_conversation|daily_review|mixed|unknown","confidence":0.0,"reason":"一句话原因","signals":["关键证据1","关键证据2"]}',
+    '',
+    '元信息：',
+    `- 发送人：${meta.senderName}`,
+    `- 录音/文字记录：${meta.originalStem}`,
+    `- 录音时间：${formatChineseDateTime(meta.date)}`,
+    '',
+    '规则初判：',
+    JSON.stringify(ruleResult, null, 2),
+    '',
+    '--- 录音类型识别 Prompt ---',
+    promptText,
+    '',
+    '--- 逐字稿片段 ---',
+    transcriptText,
+  ].join('\n');
+}
+
+async function saveRecordingTypeDecision(messageId, decision) {
+  const outputDir = path.join(transcriptsDir, messageId, 'recording_type');
+  await mkdir(outputDir, { recursive: true });
+  await writeFile(
+    path.join(outputDir, 'recording_type.json'),
+    `${JSON.stringify(decision, null, 2)}\n`,
+    'utf8'
+  );
+}
+
+async function detectRecordingTypeWithAi(transcriptText, meta, ruleResult, options = {}) {
+  const taskContext = options.taskContext;
+  const outputDir = path.join(transcriptsDir, meta.messageId, 'recording_type');
+  const promptText = await readFile(RECORDING_TYPE_PROMPT_PATH, 'utf8');
+  const maxChars = Math.max(4000, parseInteger(RECORDING_TYPE_MAX_TRANSCRIPT_CHARS, 24000));
+  const input = buildRecordingTypeDetectionInput(
+    promptText,
+    truncateText(transcriptText, maxChars),
+    meta,
+    ruleResult
+  );
+  console.log(`录音类型 AI 识别开始：${meta.messageId}`);
+  const result = await runCodexTextTask(
+    input,
+    outputDir,
+    'codex_recording_type',
+    'codex-recording-type',
+    {
+      timeoutMs: timeoutForProcessingStep(RECORDING_TYPE_TIMEOUT_MS, taskContext, 'recording_type_codex'),
+      reasoningEffort: 'low',
+      createTimeoutError: taskContext?.timeoutMs
+        ? () => createProcessingTaskTimeoutError(taskContext, 'recording_type_codex')
+        : undefined,
+    }
+  );
+  throwIfProcessingTaskExpired(taskContext, 'recording_type_codex');
+  const json = extractJsonFromAiOutput(result.text, '录音类型 Codex 输出');
+  return normalizeRecordingTypeAiResult(json);
+}
+
+async function detectRecordingType(transcriptPath, date, senderName, originalStem, messageId, options = {}) {
+  const override = normalizeAnalysisType(options.analysisTypeOverride);
+  if (override === ANALYSIS_TYPE_SERVICE || override === ANALYSIS_TYPE_DAILY_REVIEW) {
+    const decision = {
+      type: override,
+      confidence: 1,
+      source: 'manual',
+      reason: '用户在处理指令中指定了录音类型。',
+    };
+    await saveRecordingTypeDecision(messageId, decision);
+    return decision;
+  }
+
+  const transcriptText = await readFileIfExists(transcriptPath, 'utf8');
+  const ruleResult = classifyRecordingTypeByRules(transcriptText);
+  const ruleThreshold = Math.min(Math.max(parseNumber(RECORDING_TYPE_RULE_CONFIDENCE_THRESHOLD, 0.88), 0.5), 1);
+
+  if (!recordingTypeDetectionEnabled()) {
+    const decision = {
+      type: ANALYSIS_TYPE_SERVICE,
+      confidence: 1,
+      source: 'disabled',
+      reason: '录音类型识别未启用，按默认服务客户录音处理。',
+      ruleResult,
+    };
+    await saveRecordingTypeDecision(messageId, decision);
+    return decision;
+  }
+
+  if (
+    [ANALYSIS_TYPE_SERVICE, ANALYSIS_TYPE_DAILY_REVIEW].includes(ruleResult.type)
+    && ruleResult.confidence >= ruleThreshold
+  ) {
+    await saveRecordingTypeDecision(messageId, ruleResult);
+    return ruleResult;
+  }
+
+  let aiResult = null;
+  try {
+    aiResult = await detectRecordingTypeWithAi(
+      transcriptText,
+      { date, senderName, originalStem, messageId },
+      ruleResult,
+      { taskContext: options.taskContext }
+    );
+  } catch (error) {
+    if (isProcessingTaskTimeoutError(error)) throw error;
+    console.error('录音类型 AI 识别失败，改用规则结果：', error);
+  }
+
+  const aiThreshold = Math.min(Math.max(parseNumber(RECORDING_TYPE_AI_CONFIDENCE_THRESHOLD, 0.75), 0.5), 1);
+  if (
+    aiResult
+    && [ANALYSIS_TYPE_SERVICE, ANALYSIS_TYPE_DAILY_REVIEW].includes(aiResult.type)
+    && aiResult.confidence >= aiThreshold
+  ) {
+    const decision = { ...aiResult, ruleResult };
+    await saveRecordingTypeDecision(messageId, decision);
+    return decision;
+  }
+
+  if (
+    !aiResult
+    && [ANALYSIS_TYPE_SERVICE, ANALYSIS_TYPE_DAILY_REVIEW].includes(ruleResult.type)
+    && ruleResult.confidence >= 0.68
+  ) {
+    const decision = {
+      ...ruleResult,
+      source: 'rules_fallback',
+      reason: `${ruleResult.reason} AI 识别不可用，按规则结果继续处理。`,
+    };
+    await saveRecordingTypeDecision(messageId, decision);
+    return decision;
+  }
+
+  const decision = {
+    type: ANALYSIS_TYPE_UNKNOWN,
+    confidence: aiResult?.confidence || ruleResult.confidence || 0,
+    source: aiResult ? 'combined' : 'rules',
+    reason: aiResult?.reason || ruleResult.reason || '无法稳定判断录音类型。',
+    ruleResult,
+    aiResult,
+  };
+  await saveRecordingTypeDecision(messageId, decision);
+  return decision;
 }
 
 async function readFileIfExists(filePath, encoding = 'utf8') {
@@ -3524,6 +5122,14 @@ function normalizeEntityName(raw, fallback = '') {
     .slice(0, 40);
 }
 
+function canonicalCustomerProfileName(raw) {
+  const normalized = normalizeEntityName(raw);
+  return new Map([
+    ['98卡张女士', '张女士'],
+    ['98张女士', '张女士'],
+  ]).get(normalized) || normalized;
+}
+
 function profilePathFor(dir, name) {
   const safeName = normalizeEntityName(name, '未命名');
   return path.join(dir, `${safeName}.md`);
@@ -3579,14 +5185,71 @@ function formatProfileContext(title, profiles) {
   ].join('\n');
 }
 
-function buildServiceAnalysisFileBase(date, senderName, originalStem) {
+function buildServiceAnalysisFileBase(
+  date,
+  senderName,
+  originalStem,
+  analysisProfile = analysisProfileForType(),
+  meta = {}
+) {
+  const profile = analysisProfile || analysisProfileForType();
+  if (profile.type === ANALYSIS_TYPE_SERVICE) {
+    return buildCustomerServiceFileBase(
+      date,
+      meta.beauticianName || senderName,
+      meta.customerName,
+      originalStem,
+      profile.reportFileSuffix
+    );
+  }
   return safeNamePart(
-    `${formatFileTimestamp(date)}-${senderName}-${originalStem}-美容师服务分析报告`,
-    '美容师服务分析报告'
+    `${formatFileTimestamp(date)}-${senderName}-${originalStem}-${profile.reportFileSuffix}`,
+    profile.reportFileSuffix
   );
 }
 
-function buildServiceAnalysisPrompt(promptText, transcriptText, meta) {
+function escapeHtmlText(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildAnalysisReportTitle(analysisProfile, meta = {}) {
+  const profile = analysisProfile || analysisProfileForType();
+  const parts = [profile.materialLabel];
+  const isServiceReport = profile.type === ANALYSIS_TYPE_SERVICE;
+  const beauticianName = meta.beauticianName || (isServiceReport ? '美容师未识别' : '');
+  const customerName = meta.customerName || (isServiceReport ? '客户名未知' : '');
+  if (beauticianName) parts.push(`美容师：${beauticianName}`);
+  if (customerName) parts.push(`客户：${customerName}`);
+  parts.push(`日期：${formatChineseDate(meta.titleDate || meta.date || new Date())}`);
+  return parts.join('｜');
+}
+
+function applyAnalysisReportTitle(html, title) {
+  const escapedTitle = escapeHtmlText(title);
+  let output = String(html || '');
+  if (!title || !output.trim()) return output;
+
+  if (/<title\b[^>]*>[\s\S]*?<\/title>/i.test(output)) {
+    output = output.replace(/<title\b([^>]*)>[\s\S]*?<\/title>/i, `<title$1>${escapedTitle}</title>`);
+  } else if (/<head\b[^>]*>/i.test(output)) {
+    output = output.replace(/<head\b[^>]*>/i, (match) => `${match}\n  <title>${escapedTitle}</title>`);
+  }
+
+  if (/<h1\b[^>]*>[\s\S]*?<\/h1>/i.test(output)) {
+    output = output.replace(/<h1\b([^>]*)>[\s\S]*?<\/h1>/i, `<h1$1>${escapedTitle}</h1>`);
+  } else if (/<body\b[^>]*>/i.test(output)) {
+    output = output.replace(/<body\b[^>]*>/i, (match) => `${match}\n  <h1>${escapedTitle}</h1>`);
+  }
+
+  return output;
+}
+
+function buildServiceAnalysisPrompt(promptText, transcriptText, meta, analysisProfile = analysisProfileForType()) {
+  const profile = analysisProfile || analysisProfileForType();
+  const reportTitle = meta.reportTitle || buildAnalysisReportTitle(profile, meta);
   return [
     '请严格根据下面的「分析 Prompt」和「逐字稿」生成完整 HTML 报告。',
     '',
@@ -3595,11 +5258,17 @@ function buildServiceAnalysisPrompt(promptText, transcriptText, meta) {
     '- 不要输出 Markdown 代码围栏。',
     '- 不要输出解释、前言或后记。',
     '- HTML 需要可直接保存为 .html 并在浏览器打开。',
+    `- HTML 的 <title> 和页面主标题 <h1> 必须使用：${reportTitle}`,
     '',
     '报告元信息：',
+    `- 报告标题：${reportTitle}`,
+    `- 分析类型：${profile.label}`,
     `- 发送人：${meta.senderName}`,
+    `- 美容师：${meta.beauticianName || meta.senderName || '未知'}`,
+    `- 客户：${meta.customerName || '客户名未知'}`,
     `- 录音文件：${meta.originalStem}`,
     `- 录音时间：${formatChineseDateTime(meta.date)}`,
+    `- 标题日期：${formatChineseDate(meta.titleDate || meta.date)}`,
     '',
     '--- 分析 Prompt ---',
     promptText,
@@ -3631,15 +5300,17 @@ function extractHtmlFromAnalysisOutput(output, providerName = 'AI') {
   throw new Error(`${providerName} 没有输出可识别的 HTML：${text.slice(0, 300)}`);
 }
 
-async function buildServiceAnalysisInput(transcriptPath, outputDir, date, senderName, originalStem, filePrefix) {
-  const promptText = await readFile(SERVICE_ANALYSIS_PROMPT_PATH, 'utf8');
+async function buildServiceAnalysisInput(transcriptPath, outputDir, date, senderName, originalStem, filePrefix, analysisProfile = analysisProfileForType(), metaOverrides = {}) {
+  const profile = analysisProfile || analysisProfileForType();
+  const promptText = await readFile(profile.promptPath, 'utf8');
   const transcriptText = await readFile(transcriptPath, 'utf8');
   const input = buildServiceAnalysisPrompt(promptText, transcriptText, {
     date,
     senderName,
     originalStem,
-  });
-  await writeFile(path.join(outputDir, `${filePrefix}_service_analysis_prompt.txt`), input, 'utf8');
+    ...metaOverrides,
+  }, profile);
+  await writeFile(path.join(outputDir, `${filePrefix}_${profile.filePrefix}_prompt.txt`), input, 'utf8');
   return input;
 }
 
@@ -3703,15 +5374,19 @@ async function runCodexTextTask(input, outputDir, filePrefix, label, options = {
 
 async function runCodexHtmlAnalysis(transcriptPath, outputDir, date, senderName, originalStem, options = {}) {
   const taskContext = options.taskContext;
+  const analysisProfile = options.analysisProfile || analysisProfileForType();
+  const metaOverrides = options.meta || {};
   const input = await buildServiceAnalysisInput(
     transcriptPath,
     outputDir,
     date,
     senderName,
     originalStem,
-    'codex'
+    'codex',
+    analysisProfile,
+    metaOverrides
   );
-  const codexOutputPath = path.join(outputDir, 'codex_service_analysis_output.html');
+  const codexOutputPath = path.join(outputDir, `codex_${analysisProfile.filePrefix}_output.html`);
   const args = [
     'exec',
     '--ephemeral',
@@ -3735,23 +5410,23 @@ async function runCodexHtmlAnalysis(transcriptPath, outputDir, date, senderName,
   const result = await runCommandWithInput(
     CODEX_CLI_PATH,
     args,
-    'codex-service-analysis',
+    `codex-${analysisProfile.filePrefix}`,
     {
       cwd: BL71_REPO_DIR,
       input,
-      timeoutMs: timeoutForProcessingStep(CODEX_TIMEOUT_MS, taskContext, 'service_analysis_codex'),
+      timeoutMs: timeoutForProcessingStep(CODEX_TIMEOUT_MS, taskContext, `${analysisProfile.filePrefix}_codex`),
       createTimeoutError: taskContext?.timeoutMs
-        ? () => createProcessingTaskTimeoutError(taskContext, 'service_analysis_codex')
+        ? () => createProcessingTaskTimeoutError(taskContext, `${analysisProfile.filePrefix}_codex`)
         : undefined,
     }
   );
-  throwIfProcessingTaskExpired(taskContext, 'service_analysis_codex');
+  throwIfProcessingTaskExpired(taskContext, `${analysisProfile.filePrefix}_codex`);
 
   if (result.stdout.trim()) {
-    await writeFile(path.join(outputDir, 'codex_service_analysis_stdout.txt'), result.stdout, 'utf8');
+    await writeFile(path.join(outputDir, `codex_${analysisProfile.filePrefix}_stdout.txt`), result.stdout, 'utf8');
   }
   if (result.stderr.trim()) {
-    await writeFile(path.join(outputDir, 'codex_service_analysis_stderr.txt'), result.stderr, 'utf8');
+    await writeFile(path.join(outputDir, `codex_${analysisProfile.filePrefix}_stderr.txt`), result.stderr, 'utf8');
   }
 
   const output = await readFile(codexOutputPath, 'utf8').catch(() => result.stdout);
@@ -3760,15 +5435,19 @@ async function runCodexHtmlAnalysis(transcriptPath, outputDir, date, senderName,
 
 async function runWorkBuddyHtmlAnalysis(transcriptPath, outputDir, date, senderName, originalStem, options = {}) {
   const taskContext = options.taskContext;
+  const analysisProfile = options.analysisProfile || analysisProfileForType();
+  const metaOverrides = options.meta || {};
   const input = await buildServiceAnalysisInput(
     transcriptPath,
     outputDir,
     date,
     senderName,
     originalStem,
-    'workbuddy'
+    'workbuddy',
+    analysisProfile,
+    metaOverrides
   );
-  const workbuddyOutputPath = path.join(outputDir, 'workbuddy_service_analysis_output.txt');
+  const workbuddyOutputPath = path.join(outputDir, `workbuddy_${analysisProfile.filePrefix}_output.txt`);
 
   const args = [
     WORKBUDDY_CLI_PATH,
@@ -3785,20 +5464,20 @@ async function runWorkBuddyHtmlAnalysis(transcriptPath, outputDir, date, senderN
   const result = await runCommandWithInput(
     WORKBUDDY_NODE_PATH,
     args,
-    'workbuddy-service-analysis',
+    `workbuddy-${analysisProfile.filePrefix}`,
     {
       cwd: BL71_REPO_DIR,
       input,
-      timeoutMs: timeoutForProcessingStep(WORKBUDDY_TIMEOUT_MS, taskContext, 'service_analysis_workbuddy'),
+      timeoutMs: timeoutForProcessingStep(WORKBUDDY_TIMEOUT_MS, taskContext, `${analysisProfile.filePrefix}_workbuddy`),
       createTimeoutError: taskContext?.timeoutMs
-        ? () => createProcessingTaskTimeoutError(taskContext, 'service_analysis_workbuddy')
+        ? () => createProcessingTaskTimeoutError(taskContext, `${analysisProfile.filePrefix}_workbuddy`)
         : undefined,
     }
   );
-  throwIfProcessingTaskExpired(taskContext, 'service_analysis_workbuddy');
+  throwIfProcessingTaskExpired(taskContext, `${analysisProfile.filePrefix}_workbuddy`);
 
   if (result.stderr.trim()) {
-    await writeFile(path.join(outputDir, 'workbuddy_service_analysis_stderr.txt'), result.stderr, 'utf8');
+    await writeFile(path.join(outputDir, `workbuddy_${analysisProfile.filePrefix}_stderr.txt`), result.stderr, 'utf8');
   }
   await writeFile(workbuddyOutputPath, result.stdout, 'utf8');
   return extractHtmlFromAnalysisOutput(result.stdout, 'WorkBuddy');
@@ -3806,24 +5485,27 @@ async function runWorkBuddyHtmlAnalysis(transcriptPath, outputDir, date, senderN
 
 async function runServiceAnalysisHtml(transcriptPath, outputDir, date, senderName, originalStem, options = {}) {
   const taskContext = options.taskContext;
+  const analysisProfile = options.analysisProfile || analysisProfileForType();
+  const meta = options.meta || {};
   const provider = serviceAnalysisProvider();
   const startedAt = Date.now();
-  console.log(`美容师服务分析开始：provider=${provider}`);
+  console.log(`${analysisProfile.materialLabel}开始：provider=${provider}`);
   let html;
   if (provider === 'codex') {
-    html = await runCodexHtmlAnalysis(transcriptPath, outputDir, date, senderName, originalStem, { taskContext });
+    html = await runCodexHtmlAnalysis(transcriptPath, outputDir, date, senderName, originalStem, { taskContext, analysisProfile, meta });
   } else if (provider === 'workbuddy') {
-    html = await runWorkBuddyHtmlAnalysis(transcriptPath, outputDir, date, senderName, originalStem, { taskContext });
+    html = await runWorkBuddyHtmlAnalysis(transcriptPath, outputDir, date, senderName, originalStem, { taskContext, analysisProfile, meta });
   } else {
     throw new Error(`SERVICE_ANALYSIS_PROVIDER_INVALID:${SERVICE_ANALYSIS_PROVIDER}`);
   }
-  console.log(`美容师服务分析完成：provider=${provider}，耗时 ${formatDuration((Date.now() - startedAt) / 1000)}`);
+  console.log(`${analysisProfile.materialLabel}完成：provider=${provider}，耗时 ${formatDuration((Date.now() - startedAt) / 1000)}`);
   return html;
 }
 
 async function screenshotHtml(htmlPath, screenshotPath, options = {}) {
   const taskContext = options.taskContext;
   throwIfProcessingTaskExpired(taskContext, 'analysis_screenshot');
+  const compact = options.compact === true;
   const { chromium } = await import('playwright-core');
   const browser = await chromium.launch({
     executablePath: ANALYSIS_SCREENSHOT_CHROME_PATH,
@@ -3850,6 +5532,22 @@ async function screenshotHtml(htmlPath, screenshotPath, options = {}) {
     for (const attempt of attempts) {
       throwIfProcessingTaskExpired(taskContext, 'analysis_screenshot');
       await page.setViewportSize({ width: attempt.width, height: 1200 });
+      let viewportHeight = 1200;
+      if (compact) {
+        viewportHeight = await page.evaluate(() => {
+          const body = document.body;
+          const html = document.documentElement;
+          return Math.ceil(Math.max(
+            body?.scrollHeight || 0,
+            body?.offsetHeight || 0,
+            html?.clientHeight || 0,
+            html?.scrollHeight || 0,
+            html?.offsetHeight || 0
+          ));
+        });
+        viewportHeight = Math.min(Math.max(viewportHeight + 4, 320), 1800);
+      }
+      await page.setViewportSize({ width: attempt.width, height: viewportHeight });
       await page.screenshot({
         path: screenshotPath,
         fullPage: true,
@@ -3874,7 +5572,8 @@ async function screenshotHtml(htmlPath, screenshotPath, options = {}) {
   }
 }
 
-async function syncExperimentsToGithub(copiedPaths, date, senderName, originalStem) {
+async function syncExperimentsToGithub(copiedPaths, date, senderName, originalStem, analysisProfile = analysisProfileForType()) {
+  const profile = analysisProfile || analysisProfileForType();
   const relativePaths = copiedPaths.map(bl71RelativePath);
   await runGit(['add', '--', ...relativePaths], { cwd: BL71_REPO_DIR });
 
@@ -3887,7 +5586,7 @@ async function syncExperimentsToGithub(copiedPaths, date, senderName, originalSt
     };
   }
 
-  const commitMessage = `添加 ${formatCompactDate(date)} ${senderName} ${originalStem} 美容师服务分析报告`;
+  const commitMessage = `添加 ${formatCompactDate(date)} ${senderName} ${originalStem} ${profile.materialLabel}`;
   await runGit(['commit', '-m', commitMessage, '--only', '--', ...relativePaths], { cwd: BL71_REPO_DIR });
 
   if (parseBoolean(EXPERIMENTS_GIT_PULL_REBASE, true)) {
@@ -3930,9 +5629,171 @@ function serializableProcessingTask(task) {
     messageId: task.messageId,
     message: task.message,
     sender: task.sender,
+    analysisTypeOverride: task.analysisTypeOverride || '',
+    analysisOnly: task.analysisOnly === true,
+    force: task.force === true,
     createdAt: task.createdAt,
     attempts: task.attempts || 0,
   };
+}
+
+function processingCompletedHistoryEnabled() {
+  return parseBoolean(PROCESSING_COMPLETED_HISTORY_ENABLED, true);
+}
+
+function processedMessageHistoryTime(entry) {
+  const ms = Date.parse(entry?.completedAt || '');
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function pruneProcessedMessageHistory() {
+  if (processedMessageHistory.size <= processingCompletedHistoryMaxItems) return;
+  const entries = [...processedMessageHistory.entries()].sort(
+    (left, right) => processedMessageHistoryTime(right[1]) - processedMessageHistoryTime(left[1])
+  );
+  processedMessageHistory.clear();
+  for (const [messageId, entry] of entries.slice(0, processingCompletedHistoryMaxItems)) {
+    processedMessageHistory.set(messageId, entry);
+  }
+}
+
+function isProcessedMessageRecorded(messageId) {
+  return Boolean(messageId && processedMessageHistory.has(messageId));
+}
+
+async function persistProcessedMessageHistory() {
+  if (!processingCompletedHistoryEnabled()) return;
+  try {
+    pruneProcessedMessageHistory();
+    await mkdir(path.dirname(processedMessagesStatePath), { recursive: true });
+    const messages = {};
+    for (const [messageId, entry] of processedMessageHistory.entries()) {
+      messages[messageId] = entry;
+    }
+    await writeFile(
+      processedMessagesStatePath,
+      `${JSON.stringify({ updatedAt: new Date().toISOString(), messages }, null, 2)}\n`,
+      'utf8'
+    );
+  } catch (error) {
+    console.error('保存已处理消息账本失败：', error);
+  }
+}
+
+async function hasCompletedLocalAnalysisArtifact(messageId) {
+  if (!messageId) return false;
+  const outputDir = path.join(transcriptsDir, messageId);
+  let children = [];
+  try {
+    children = await readdir(outputDir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+
+  for (const child of children) {
+    if (!child.isDirectory() || !['service_analysis', 'daily_review'].includes(child.name)) continue;
+    let artifacts = [];
+    try {
+      artifacts = await readdir(path.join(outputDir, child.name), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const hasFinalHtml = artifacts.some(
+      (artifact) => artifact.isFile()
+        && artifact.name.endsWith('.html')
+        && !artifact.name.startsWith('codex_')
+        && !artifact.name.startsWith('workbuddy_')
+    );
+    const hasFinalScreenshot = artifacts.some(
+      (artifact) => artifact.isFile() && artifact.name.endsWith('.jpg')
+    );
+    if (hasFinalHtml && hasFinalScreenshot) return true;
+  }
+
+  return false;
+}
+
+async function inferProcessedMessagesFromTranscripts() {
+  let inferredCount = 0;
+  try {
+    const entries = await readdir(transcriptsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith('om_')) continue;
+      if (processedMessageHistory.has(entry.name)) continue;
+
+      const outputDir = path.join(transcriptsDir, entry.name);
+      if (!await hasCompletedLocalAnalysisArtifact(entry.name)) continue;
+
+      let completedAt = new Date().toISOString();
+      try {
+        const info = await stat(outputDir);
+        completedAt = new Date(info.mtimeMs).toISOString();
+      } catch {
+        // Keep the current timestamp if the local artifact directory cannot be stat'ed.
+      }
+
+      processedMessageHistory.set(entry.name, {
+        completedAt,
+        source: 'local_artifacts',
+      });
+      inferredCount += 1;
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.error('从本地转写产物补录已处理消息失败：', error);
+    }
+  }
+  return inferredCount;
+}
+
+async function restoreProcessedMessageHistory() {
+  if (!processingCompletedHistoryEnabled()) {
+    console.log('已处理消息账本：未启用');
+    return;
+  }
+
+  let loadedCount = 0;
+  try {
+    const raw = await readFile(processedMessagesStatePath, 'utf8');
+    const state = parseJson(raw, {});
+    const messages = state?.messages && typeof state.messages === 'object' ? state.messages : {};
+    for (const [messageId, entry] of Object.entries(messages)) {
+      if (!messageId) continue;
+      processedMessageHistory.set(messageId, {
+        ...(entry && typeof entry === 'object' ? entry : {}),
+        completedAt: entry?.completedAt || new Date().toISOString(),
+      });
+      loadedCount += 1;
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.error('恢复已处理消息账本失败：', error);
+    }
+  }
+
+  const inferredCount = await inferProcessedMessagesFromTranscripts();
+  pruneProcessedMessageHistory();
+  for (const [messageId, entry] of processedMessageHistory.entries()) {
+    recentlyCompletedProcessing.set(messageId, processedMessageHistoryTime(entry) || Date.now());
+  }
+
+  if (loadedCount || inferredCount) {
+    console.log(
+      `已恢复已处理消息账本 ${processedMessageHistory.size} 条，其中从本地产物补录 ${inferredCount} 条。`
+    );
+  }
+  if (inferredCount) {
+    await persistProcessedMessageHistory();
+  }
+}
+
+async function rememberProcessedMessage(messageId, metadata = {}) {
+  if (!processingCompletedHistoryEnabled() || !messageId) return;
+  processedMessageHistory.set(messageId, {
+    completedAt: new Date().toISOString(),
+    ...metadata,
+  });
+  await persistProcessedMessageHistory();
 }
 
 async function persistProcessingQueue() {
@@ -3957,9 +5818,26 @@ async function restoreProcessingQueue() {
     const raw = await readFile(processingQueueStatePath, 'utf8');
     const state = parseJson(raw, {});
     const tasks = Array.isArray(state.tasks) ? state.tasks : [];
+    let restoredCount = 0;
+    let skippedCompletedCount = 0;
     for (const savedTask of tasks) {
       if (!savedTask?.message?.message_id || !savedTask.kind) continue;
       const messageId = savedTask.message.message_id;
+      const force = savedTask.force === true;
+      if (!force && isProcessedMessageRecorded(messageId) && savedTask.analysisOnly !== true) {
+        skippedCompletedCount += 1;
+        continue;
+      }
+      if (!force && savedTask.analysisOnly !== true && await hasCompletedLocalAnalysisArtifact(messageId)) {
+        skippedCompletedCount += 1;
+        await rememberProcessedMessage(messageId, {
+          kind: savedTask.kind,
+          label: savedTask.label || processingKindLabel(savedTask.kind),
+          senderName: savedTask.sender?.name || '',
+          source: 'local_artifacts',
+        });
+        continue;
+      }
       if (processingTaskMessageIds.has(messageId)) continue;
       const id = Number(savedTask.id) > 0 ? Number(savedTask.id) : ++processingTaskSeq;
       processingTaskSeq = Math.max(processingTaskSeq, id);
@@ -3970,14 +5848,23 @@ async function restoreProcessingQueue() {
         messageId,
         message: savedTask.message,
         sender: savedTask.sender || null,
+        analysisTypeOverride: normalizeAnalysisType(savedTask.analysisTypeOverride),
+        analysisOnly: savedTask.analysisOnly === true,
+        force,
         createdAt: savedTask.createdAt || new Date().toISOString(),
         attempts: Number(savedTask.attempts || 0) + 1,
       };
       processingQueue.push(task);
       processingTaskMessageIds.add(messageId);
+      restoredCount += 1;
     }
-    if (processingQueue.length) {
-      console.log(`已从本地队列文件恢复 ${processingQueue.length} 个未完成录音处理任务。`);
+    if (restoredCount) {
+      console.log(`已从本地队列文件恢复 ${restoredCount} 个未完成录音处理任务。`);
+    }
+    if (skippedCompletedCount) {
+      console.log(`已跳过本地队列里 ${skippedCompletedCount} 个已完成录音处理任务。`);
+    }
+    if (restoredCount || skippedCompletedCount) {
       await persistProcessingQueue();
     }
   } catch (error) {
@@ -3998,9 +5885,12 @@ function isRecentlyCompletedProcessing(messageId) {
   return true;
 }
 
-function markProcessingCompleted(messageId) {
-  if (!messageId || processingCompletedDedupWindowMs <= 0) return;
-  recentlyCompletedProcessing.set(messageId, Date.now());
+async function markProcessingCompleted(messageId, metadata = {}) {
+  if (!messageId) return;
+  if (processingCompletedDedupWindowMs > 0) {
+    recentlyCompletedProcessing.set(messageId, Date.now());
+  }
+  await rememberProcessedMessage(messageId, metadata);
 }
 
 function processingKindLabel(kind) {
@@ -4009,8 +5899,50 @@ function processingKindLabel(kind) {
   return '录音';
 }
 
+async function resolveProcessingFailureRecipient(task) {
+  if (task?.kind !== 'audio') return task?.sender || null;
+
+  const owner = await getChatOwnerSender(task.message);
+  if (owner?.id) return owner;
+
+  console.warn(`录音处理失败但未能获取群主，失败提示将不 @ 发送人：${task.messageId}`);
+  return null;
+}
+
+async function replyQueuedProcessingFailure(task, text) {
+  const recipient = await resolveProcessingFailureRecipient(task);
+  await replyText(task.messageId, text, recipient);
+}
+
+async function resolveAudioFailureRecipient(sender, options = {}) {
+  if (typeof options.failureRecipientProvider === 'function') {
+    return await options.failureRecipientProvider();
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'failureRecipient')) {
+    return options.failureRecipient;
+  }
+  return sender;
+}
+
+async function replyAudioProcessingFailure(message, text, sender, options = {}) {
+  const recipient = await resolveAudioFailureRecipient(sender, options);
+  await replyText(message.message_id, text, recipient);
+}
+
+function createAudioFailureAlreadyRepliedError(message = 'AUDIO_PROCESSING_FAILED_AFTER_REPLY') {
+  const error = new Error(message);
+  error.audioFailureAlreadyReplied = true;
+  return error;
+}
+
+async function replyAudioProcessingFailureAndThrow(message, text, sender, options = {}) {
+  await replyAudioProcessingFailure(message, text, sender, options);
+  throw createAudioFailureAlreadyRepliedError();
+}
+
 function processingBlockReason(messageId, force = false) {
   if (force) return '';
+  if (isProcessedMessageRecorded(messageId)) return 'completed';
   if (processingTaskMessageIds.has(messageId)) return 'pending';
   if (isRecentlyCompletedProcessing(messageId)) return 'recent';
   return '';
@@ -4091,24 +6023,38 @@ async function runQueuedProcessingTask(task) {
   );
 
   try {
+    const processingOptions = {
+      sendInitialReply: false,
+      taskContext,
+      analysisTypeOverride: task.analysisTypeOverride || '',
+      analysisOnly: task.analysisOnly === true,
+      failureRecipientProvider: task.kind === 'audio'
+        ? () => resolveProcessingFailureRecipient(task)
+        : undefined,
+    };
     const taskPromise = task.kind === 'feishu_minutes_share'
-      ? processFeishuMinutesShareMessage(task.message, task.sender, { sendInitialReply: false, taskContext })
+      ? processFeishuMinutesShareMessage(task.message, task.sender, processingOptions)
       : task.kind === 'transcript_document'
-        ? processTranscriptDocumentMessage(task.message, task.sender, { sendInitialReply: false, taskContext })
-        : processAudioMessage(task.message, task.sender, { sendInitialReply: false, taskContext });
+        ? processTranscriptDocumentMessage(task.message, task.sender, processingOptions)
+        : task.analysisOnly
+          ? processExistingTranscriptMessage(task.message, task.sender, processingOptions)
+          : processAudioMessage(task.message, task.sender, processingOptions);
     await withProcessingTaskDeadline(taskPromise, taskContext);
     console.log(`队列任务 #${task.id} 处理完成，耗时 ${formatDurationMs(Date.now() - startedAt)}。`);
-    markProcessingCompleted(task.messageId);
+    await markProcessingCompleted(task.messageId, {
+      kind: task.kind,
+      label: task.label || processingKindLabel(task.kind),
+      senderName: task.sender?.name || '',
+    });
   } catch (error) {
     if (isProcessingTaskTimeoutError(error)) {
       console.warn(
         `队列任务 #${task.id} 已超时跳过：${task.messageId}，耗时 ${formatDurationMs(Date.now() - startedAt)}，阶段 ${error.stage || '-'}。`
       );
       try {
-        await replyText(
-          task.messageId,
-          `亲爱的，这条${task.label || '内容'}处理超过 ${formatDurationMs(taskContext.timeoutMs)}，我先跳过，继续处理下一条。您可以稍后引用它发送“重新处理”。`,
-          task.sender
+        await replyQueuedProcessingFailure(
+          task,
+          `亲爱的，这条${task.label || '内容'}处理超过 ${formatDurationMs(taskContext.timeoutMs)}，我先跳过，继续处理下一条。您可以稍后引用它发送“重新处理”。`
         );
       } catch (replyError) {
         if (isFeishuMessageWithdrawnError(replyError)) {
@@ -4125,9 +6071,14 @@ async function runQueuedProcessingTask(task) {
       return;
     }
 
+    if (error?.audioFailureAlreadyReplied) {
+      console.error(`队列任务 #${task.id} 处理失败，已发送失败提示：${task.messageId}`, error);
+      return;
+    }
+
     console.error(`队列任务 #${task.id} 处理失败：${task.messageId}`, error);
     try {
-      await replyText(task.messageId, '这条消息处理失败了，我已经在本地日志里记录错误。', task.sender);
+      await replyQueuedProcessingFailure(task, '这条消息处理失败了，我已经在本地日志里记录错误。');
     } catch (replyError) {
       if (isFeishuMessageWithdrawnError(replyError)) {
         console.warn(`队列任务 #${task.id} 对应消息已撤回，无法回复失败提示：${task.messageId}`);
@@ -4145,14 +6096,24 @@ async function runQueuedProcessingTask(task) {
   }
 }
 
-async function enqueueProcessingTask({ message, sender, kind, force = false }) {
+async function enqueueProcessingTask({ message, sender, kind, force = false, analysisTypeOverride = '', analysisOnly = false }) {
   const blockReason = processingBlockReason(message.message_id, force);
   if (blockReason) {
     return { skipped: true, reason: blockReason };
   }
+  if (!force && analysisOnly !== true && await hasCompletedLocalAnalysisArtifact(message.message_id)) {
+    await rememberProcessedMessage(message.message_id, {
+      kind,
+      label: processingKindLabel(kind),
+      senderName: sender?.name || '',
+      source: 'local_artifacts',
+    });
+    return { skipped: true, reason: 'completed' };
+  }
 
   const id = ++processingTaskSeq;
   const label = processingKindLabel(kind);
+  const normalizedAnalysisTypeOverride = normalizeAnalysisType(analysisTypeOverride);
   const task = {
     id,
     kind,
@@ -4160,13 +6121,16 @@ async function enqueueProcessingTask({ message, sender, kind, force = false }) {
     messageId: message.message_id,
     message,
     sender,
+    analysisTypeOverride: normalizedAnalysisTypeOverride,
+    analysisOnly: analysisOnly === true,
+    force: force === true,
     createdAt: new Date().toISOString(),
     attempts: 0,
   };
   processingQueue.push(task);
   processingTaskMessageIds.add(message.message_id);
   console.log(
-    `处理任务已入队 #${id}：${label} ${message.message_id}，发送人：${sender?.name || '未知'}，等待 ${Math.max(0, processingQueue.length - 1)}，运行中 ${activeProcessingCount}/${processingConcurrency}`
+    `处理任务已入队 #${id}：${label} ${message.message_id}，发送人：${sender?.name || '未知'}${normalizedAnalysisTypeOverride ? `，指定类型：${formatAnalysisTypeLabel(normalizedAnalysisTypeOverride)}` : ''}，等待 ${Math.max(0, processingQueue.length - 1)}，运行中 ${activeProcessingCount}/${processingConcurrency}`
   );
   await persistProcessingQueue();
   scheduleProcessingQueue();
@@ -4189,11 +6153,20 @@ async function enqueueProcessableMessage(message, sender, kind, options = {}) {
     }
     return { skipped: true, reason: blockReason };
   }
+  if (blockReason === 'completed') {
+    console.log(`跳过重复处理：${message.message_id} 已经处理完成过。`);
+    if (options.replyOnSkip !== false) {
+      await replyText(message.message_id, '亲爱的，这条内容已经处理完成过。如需重新生成，请引用它发送“重新处理”。', sender);
+    }
+    return { skipped: true, reason: blockReason };
+  }
 
   if (options.sendInitialReply !== false) {
-    const initialText = kind === 'transcript_document'
-      ? '亲爱的，您的文字记录我已收到，我马上分析处理'
-      : '亲爱的，您的录音我已收到，我马上分析处理';
+    const initialText = options.analysisOnly
+      ? '亲爱的，已收到您的重新分析请求，我马上重新生成报告'
+      : kind === 'transcript_document'
+        ? '亲爱的，您的文字记录我已收到，我马上分析处理'
+        : '亲爱的，您的录音我已收到，我马上分析处理';
     await replyText(message.message_id, initialText, sender);
   }
   return await enqueueProcessingTask({
@@ -4201,6 +6174,8 @@ async function enqueueProcessableMessage(message, sender, kind, options = {}) {
     sender,
     kind,
     force: options.force === true,
+    analysisTypeOverride: options.analysisTypeOverride || '',
+    analysisOnly: options.analysisOnly === true,
   });
 }
 
@@ -4257,7 +6232,7 @@ function describeBl71Artifacts(relativePaths) {
     parts.push(rawMaterialUploadAudio() ? '录音和逐字稿' : '逐字稿');
   }
   if (rels.some((rel) => rel.startsWith('experiments/'))) {
-    parts.push('服务分析报告');
+    parts.push(rels.some((rel) => rel.includes('客情提醒')) ? '客情提醒' : '分析报告');
   }
   if (rels.some((rel) => rel.startsWith('knowledge_base/美容师画像/'))) {
     parts.push('美容师画像');
@@ -4271,8 +6246,8 @@ function describeBl71Artifacts(relativePaths) {
   return uniquePaths(parts).join('、') || '文件';
 }
 
-async function archiveServiceAnalysisArtifacts(htmlPath, screenshotPath, date) {
-  const targetDir = experimentsDailyDir(date);
+async function archiveServiceAnalysisArtifacts(htmlPath, screenshotPath, date, analysisProfile = analysisProfileForType()) {
+  const targetDir = experimentsDailyDir(date, analysisProfile);
   await mkdir(targetDir, { recursive: true });
   const copiedHtmlPath = await copyRawMaterialFile(htmlPath, targetDir);
   const copiedScreenshotPath = await copyRawMaterialFile(screenshotPath, targetDir);
@@ -4286,18 +6261,41 @@ async function archiveServiceAnalysisArtifacts(htmlPath, screenshotPath, date) {
 async function generateServiceAnalysisReport(transcriptPath, date, senderName, originalStem, messageId, options = {}) {
   if (!serviceAnalysisEnabled()) return null;
   const taskContext = options.taskContext;
+  const analysisProfile = options.analysisProfile || analysisProfileForType();
+  const reportMeta = {
+    date,
+    senderName,
+    beauticianName: options.beauticianName || senderName,
+    customerName: options.customerName || '',
+    titleDate: options.titleDate || date,
+    originalStem,
+  };
+  const reportTitle = buildAnalysisReportTitle(analysisProfile, reportMeta);
   throwIfProcessingTaskExpired(taskContext, 'service_analysis_prepare');
 
-  const outputDir = path.join(transcriptsDir, messageId, 'service_analysis');
+  const outputDir = path.join(transcriptsDir, messageId, analysisProfile.outputDirName);
   await mkdir(outputDir, { recursive: true });
 
-  const baseName = buildServiceAnalysisFileBase(date, senderName, originalStem);
+  const baseName = buildServiceAnalysisFileBase(
+    date,
+    senderName,
+    originalStem,
+    analysisProfile,
+    reportMeta
+  );
   const htmlPath = path.join(outputDir, `${baseName}.html`);
   const screenshotPath = path.join(outputDir, `${baseName}.jpg`);
 
-  const html = await runServiceAnalysisHtml(transcriptPath, outputDir, date, senderName, originalStem, { taskContext });
+  const html = await runServiceAnalysisHtml(transcriptPath, outputDir, date, senderName, originalStem, {
+    taskContext,
+    analysisProfile,
+    meta: {
+      ...reportMeta,
+      reportTitle,
+    },
+  });
   throwIfProcessingTaskExpired(taskContext, 'service_analysis_write_html');
-  await writeFile(htmlPath, html, 'utf8');
+  await writeFile(htmlPath, applyAnalysisReportTitle(html, reportTitle), 'utf8');
   throwIfProcessingTaskExpired(taskContext, 'analysis_screenshot');
   const screenshot = await screenshotHtml(htmlPath, screenshotPath, { taskContext });
   throwIfProcessingTaskExpired(taskContext, 'service_analysis_archive');
@@ -4305,11 +6303,11 @@ async function generateServiceAnalysisReport(transcriptPath, date, senderName, o
   let copiedPaths = [];
   let gitResult = { committed: false, pushed: false, archiveSkipped: true };
   if (options.archive !== false) {
-    archived = await archiveServiceAnalysisArtifacts(htmlPath, screenshotPath, date);
+    archived = await archiveServiceAnalysisArtifacts(htmlPath, screenshotPath, date, analysisProfile);
     copiedPaths = [archived.copiedHtmlPath, archived.copiedScreenshotPath];
     gitResult = options.sync === false
       ? { committed: false, pushed: false, syncSkipped: true }
-      : await syncExperimentsToGithub(copiedPaths, date, senderName, originalStem);
+      : await syncExperimentsToGithub(copiedPaths, date, senderName, originalStem, analysisProfile);
   }
 
   return {
@@ -4323,7 +6321,16 @@ async function generateServiceAnalysisReport(transcriptPath, date, senderName, o
   };
 }
 
-async function buildProfileUpdateInput({ transcriptPath, analysisHtmlPath, date, senderName, originalStem }) {
+async function buildProfileUpdateInput({
+  transcriptPath,
+  analysisHtmlPath,
+  date,
+  senderName,
+  originalStem,
+  beauticianName = '',
+  customerName = '',
+  analysisTypeLabel = '录音分析',
+}) {
   const promptText = await readFile(PROFILE_UPDATE_PROMPT_PATH, 'utf8');
   const maxContextChars = Math.max(20000, parseInteger(PROFILE_UPDATE_MAX_CONTEXT_CHARS, 120000));
   const transcriptText = await readFileIfExists(transcriptPath, 'utf8');
@@ -4347,7 +6354,10 @@ async function buildProfileUpdateInput({ transcriptPath, analysisHtmlPath, date,
     '请根据下面的画像更新 Prompt、逐字稿、服务分析报告和已有画像，输出画像更新 JSON。',
     '',
     '本次元信息：',
+    `- 录音类型：${analysisTypeLabel}`,
     `- 发送人/归档名：${senderName}`,
+    `- 美容师：${beauticianName || senderName || '未知'}`,
+    `- 客户：${customerName || '客户名未知'}`,
     `- 录音/文字记录：${originalStem}`,
     `- 录音时间：${formatChineseDateTime(date)}`,
     `- 今天日期：${formatDateLabel(new Date())}`,
@@ -4357,6 +6367,7 @@ async function buildProfileUpdateInput({ transcriptPath, analysisHtmlPath, date,
     '- 如果不能确认客户姓名，不要新建客户画像。',
     '- 如果只能从发送人推断美容师身份，请在 confidence 写 inferred。',
     '- markdown 字段必须是完整文件内容，可以覆盖旧文件。',
+    '- customer_profiles 必须输出空数组。客户画像由独立的 v3 流程根据客户既有档案和本次服务资料直接生成并发布。',
     '',
     '--- 画像更新 Prompt ---',
     promptText,
@@ -4364,7 +6375,7 @@ async function buildProfileUpdateInput({ transcriptPath, analysisHtmlPath, date,
     '--- 已有画像 ---',
     profileContext,
     '',
-    '--- 本次美容师服务分析报告文本 ---',
+    '--- 本次录音分析报告文本 ---',
     truncateText(stripHtmlToText(analysisHtml), analysisBudget),
     '',
     '--- 本次逐字稿 ---',
@@ -4392,7 +6403,11 @@ async function writeProfileUpdateEntries(entries, dir, kind) {
   const updatedPaths = [];
   const skipped = [];
   for (const entry of Array.isArray(entries) ? entries : []) {
-    const name = normalizeEntityName(entry?.name);
+    const name = normalizeEntityName(
+      kind === 'beautician'
+        ? canonicalBeauticianName(entry?.name)
+        : entry?.name
+    );
     if (!isConcreteProfileName(name, kind)) {
       skipped.push(entry?.name || '');
       continue;
@@ -4409,7 +6424,17 @@ async function writeProfileUpdateEntries(entries, dir, kind) {
   return { updatedPaths, skipped };
 }
 
-async function updateKnowledgeProfilesFromAnalysis({ transcriptPath, analysisHtmlPath, date, senderName, originalStem, messageId }) {
+async function updateKnowledgeProfilesFromAnalysis({
+  transcriptPath,
+  analysisHtmlPath,
+  date,
+  senderName,
+  originalStem,
+  beauticianName = '',
+  customerName = '',
+  messageId,
+  analysisTypeLabel = '录音分析',
+}) {
   if (!profileUpdateEnabled()) {
     return { updatedPaths: [], skipped: true };
   }
@@ -4422,6 +6447,9 @@ async function updateKnowledgeProfilesFromAnalysis({ transcriptPath, analysisHtm
     date,
     senderName,
     originalStem,
+    beauticianName,
+    customerName,
+    analysisTypeLabel,
   });
 
   console.log(`画像更新开始：${messageId}`);
@@ -4443,11 +6471,7 @@ async function updateKnowledgeProfilesFromAnalysis({ transcriptPath, analysisHtm
     beauticianProfilesDir(),
     'beautician'
   );
-  const customerResult = await writeProfileUpdateEntries(
-    json.customer_profiles,
-    customerProfilesDir(),
-    'customer'
-  );
+  const customerResult = { updatedPaths: [], skipped: Array.isArray(json.customer_profiles) ? json.customer_profiles.map((entry) => entry?.name || '') : [] };
   const updatedPaths = uniquePaths([
     ...beauticianResult.updatedPaths,
     ...customerResult.updatedPaths,
@@ -4468,6 +6492,53 @@ async function updateKnowledgeProfilesFromAnalysis({ transcriptPath, analysisHtm
   };
 }
 
+async function updateAndPublishCustomerProfileV3({
+  transcriptPath,
+  date,
+  beauticianName = '',
+  customerName = '',
+  messageId,
+}) {
+  const normalizedCustomer = canonicalCustomerProfileName(customerName);
+  if (!customerProfileV3Enabled()) {
+    return { updatedPaths: [], skipped: true };
+  }
+  if (!isConcreteProfileName(normalizedCustomer, 'customer')) {
+    console.log(`客户 v3 画像跳过：${messageId} 未确认具体客户姓名。`);
+    return { updatedPaths: [], skipped: true };
+  }
+
+  const outputDir = path.join(transcriptsDir, messageId, 'customer_profile_v3');
+  await mkdir(outputDir, { recursive: true });
+  const args = [
+    CUSTOMER_PROFILE_V3_PIPELINE_PATH,
+    '--customer',
+    normalizedCustomer,
+    '--transcript',
+    transcriptPath,
+    '--date',
+    date,
+  ];
+  const normalizedBeautician = canonicalBeauticianName(beauticianName);
+  if (normalizedBeautician) args.push('--stylist', normalizedBeautician);
+  if (CODEX_MODEL) args.push('--model', CODEX_MODEL);
+  if (parseBoolean(CUSTOMER_PROFILE_V3_DEPLOY_ENABLED, true)) args.push('--deploy');
+
+  console.log(`客户 v3 画像生成开始：${messageId}，客户=${normalizedCustomer}`);
+  const result = await runCommand(process.execPath, args, '客户 v3 画像生成与发布', {
+    cwd: BL71_REPO_DIR,
+    timeoutMs: CUSTOMER_PROFILE_V3_TIMEOUT_MS,
+  });
+  await writeFile(path.join(outputDir, 'pipeline_stdout.txt'), result.stdout || '', 'utf8');
+  await writeFile(path.join(outputDir, 'pipeline_stderr.txt'), result.stderr || '', 'utf8');
+  if (result.code !== 0) {
+    throw new Error(`客户 v3 画像生成与发布失败：${result.stderr || result.stdout || `退出码 ${result.code}`}`);
+  }
+  const profilePath = path.join(customerProfilesDir(), `${normalizedCustomer}.md`);
+  console.log(`客户 v3 画像生成完成：${messageId}，客户=${normalizedCustomer}`);
+  return { updatedPaths: [profilePath] };
+}
+
 function normalizeXiaomianAoCustomerName(raw) {
   return normalizeEntityName(
     String(raw || '')
@@ -4475,6 +6546,49 @@ function normalizeXiaomianAoCustomerName(raw) {
       .replace(/(?:的|客户|顾客|小棉袄|爱心贴)+$/g, '')
       .replace(/[，。,.!?！？:：；;、"'“”‘’（）()[\]【】]/g, '')
   );
+}
+
+function normalizeXiaomianAoRequestText(text) {
+  return cleanCommandText(text)
+    .replace(/\s+/g, ' ')
+    .replace(/^[，。,.!?！？:：；;、\s]+|[，。,.!?！？:：；;、\s]+$/g, '')
+    .trim();
+}
+
+function escapeRegExp(text) {
+  return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripXiaomianAoCommandWords(text, customerName) {
+  let output = normalizeXiaomianAoRequestText(text);
+  const customerPattern = escapeRegExp(customerName);
+  const commandPatterns = [
+    new RegExp(`^(?:帮我|麻烦|请|可以|能不能|能否|请帮忙)?(?:给|为)?${customerPattern}(?:写|生成|输出|做|来|发)(?:一份|一个|个|一下)?(?:的)?(?:小棉袄|爱心贴)[，。,.!?！？:：；;、\\s]*`),
+    new RegExp(`^(?:帮我|麻烦|请|可以|能不能|能否|请帮忙)?(?:写|生成|输出|做|来|发)(?:一份|一个|个|一下)?${customerPattern}(?:的)?(?:小棉袄|爱心贴)[，。,.!?！？:：；;、\\s]*`),
+    new RegExp(`^(?:帮我|麻烦|请|可以|能不能|能否|请帮忙)?(?:给|为)?${customerPattern}(?:的)?(?:小棉袄|爱心贴)[，。,.!?！？:：；;、\\s]*`),
+  ];
+  for (const pattern of commandPatterns) {
+    output = output.replace(pattern, '');
+  }
+  return output
+    .replace(new RegExp(`(?:^|[，。,.!?！？:：；;、\\s])(?:帮我|麻烦|请|可以|能不能|能否|请帮忙|写|生成|输出|做|来|发|一份|一个|个|一下|小棉袄|爱心贴)(?=$|[，。,.!?！？:：；;、\\s])`, 'g'), ' ')
+    .replace(new RegExp(customerPattern, 'g'), '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[，。,.!?！？:：；;、\s]+|[，。,.!?！？:：；;、\s]+$/g, '')
+    .trim();
+}
+
+function extractXiaomianAoSupplementalContext(text, customerName) {
+  const stripped = stripXiaomianAoCommandWords(text, customerName);
+  if (compactSearchKey(stripped).length >= 8) return stripped;
+
+  const raw = normalizeXiaomianAoRequestText(text);
+  const commandOnly = stripXiaomianAoCommandWords(
+    raw.replace(/她|他|客户|顾客|姐姐|最近|这两天|今天|昨天|需求|情况/g, ''),
+    customerName
+  );
+  if (!commandOnly && compactSearchKey(raw).length >= 24) return raw;
+  return '';
 }
 
 function parseXiaomianAoCommand(text) {
@@ -4491,7 +6605,13 @@ function parseXiaomianAoCommand(text) {
   for (const pattern of patterns) {
     const match = raw.match(pattern);
     const customerName = normalizeXiaomianAoCustomerName(match?.[1]);
-    if (customerName) return { customerName };
+    if (customerName) {
+      return {
+        customerName,
+        requestText: normalizeXiaomianAoRequestText(text),
+        supplementalContext: extractXiaomianAoSupplementalContext(text, customerName),
+      };
+    }
   }
   return null;
 }
@@ -4556,13 +6676,15 @@ function formatRelatedFilesContext(title, files) {
   ].join('\n');
 }
 
-async function buildXiaomianAoInput(customerName, sender, message) {
+async function buildXiaomianAoInput(customerName, sender, message, command = {}) {
   const promptText = await readFile(XIAOMIAN_AO_PROMPT_PATH, 'utf8');
   const maxContextChars = Math.max(20000, parseInteger(XIAOMIAN_AO_MAX_CONTEXT_CHARS, 100000));
+  const requestText = command.requestText || normalizeXiaomianAoRequestText(messageContentOf(message)?.text || '');
+  const supplementalContext = command.supplementalContext || extractXiaomianAoSupplementalContext(requestText, customerName);
   const customerProfiles = (await readProfileFiles(customerProfilesDir()))
     .filter((profile) => profileMatchesEntity(profile, customerName));
   const beauticianProfiles = sender?.name
-    ? (await readProfileFiles(beauticianProfilesDir())).filter((profile) => profileMatchesEntity(profile, sender.name))
+    ? (await readProfileFiles(beauticianProfilesDir())).filter((profile) => profileMatchesEntity(profile, canonicalBeauticianName(sender.name) || sender.name))
     : [];
   const relatedFiles = await findRelatedTextFilesByKeyword(
     [
@@ -4587,11 +6709,19 @@ async function buildXiaomianAoInput(customerName, sender, message) {
   );
   const relatedContext = truncateText(
     formatRelatedFilesContext('相关录音文字稿、分析报告和历史小棉袄', relatedFiles),
-    Math.floor(maxContextChars * 0.55)
+    Math.floor(maxContextChars * 0.50)
   );
+  const requestContext = truncateText(
+    [
+      `本次请求原文：${requestText || '未提供'}`,
+      `美容师补充的客户近况/需求：${supplementalContext || '未提供'}`,
+    ].join('\n'),
+    Math.floor(maxContextChars * 0.12)
+  );
+  const hasSupplementalContext = compactSearchKey(supplementalContext).length >= 8;
 
   return {
-    hasContext: Boolean(customerProfiles.length || relatedFiles.length),
+    hasContext: Boolean(hasSupplementalContext || customerProfiles.length || relatedFiles.length),
     input: [
       '请根据下面的“小棉袄标准 Prompt”和客户相关上下文，直接为飞书群回复生成一份简短小棉袄。',
       '',
@@ -4600,11 +6730,15 @@ async function buildXiaomianAoInput(customerName, sender, message) {
       `- 客户名：${customerName}`,
       `- 请求时间：${formatChineseDateTime(messageDate(message))}`,
       '',
+      '--- 本次美容师补充情况（优先级最高） ---',
+      requestContext,
+      '',
       '本次输出要求：',
       '- 只输出给美容师使用的小棉袄正文。',
       '- 控制在 80-160 个中文字符。',
       '- 不要输出“内部跟进”“使用到的真实细节”等分析字段。',
       '- 不要出现“录音、逐字稿、AI、分析报告、客户画像”等字样。',
+      '- 如果“本次美容师补充情况”和历史画像/材料有差异，以本次补充情况为准。',
       '- 如果上下文里的信息不足，只写稳妥、温柔、不过度具体的关怀，不要编造项目、时间或身体症状。',
       '',
       '--- 小棉袄标准 Prompt ---',
@@ -4616,6 +6750,9 @@ async function buildXiaomianAoInput(customerName, sender, message) {
       '--- 相关材料 ---',
       relatedContext,
     ].join('\n'),
+    requestText,
+    supplementalContext,
+    hasSupplementalContext,
     customerProfiles,
     relatedFiles,
   };
@@ -4633,17 +6770,23 @@ function cleanXiaomianAoOutput(output) {
     .trim();
 }
 
-async function archiveXiaomianAo(customerName, body, date, requesterName) {
+async function archiveXiaomianAo(customerName, body, date, requesterName, options = {}) {
   await mkdir(XIAOMIAN_AO_OUTPUTS_DIR, { recursive: true });
   const targetDir = path.join(XIAOMIAN_AO_OUTPUTS_DIR, `${formatCompactDate(date)}小棉袄`);
   await mkdir(targetDir, { recursive: true });
-  const fileName = `${formatFileTimestamp(date)}-${safeNamePart(customerName)}-小棉袄.md`;
+  const beauticianName = safeNamePart(canonicalBeauticianName(options.beauticianName) || '美容师未识别', '美容师未识别');
+  const customerFileName = safeNamePart(customerName, '客户名未知');
+  const fileName = `${formatFileTimestamp(date)}-${beauticianName}-${customerFileName}-小棉袄.md`;
   const filePath = path.join(targetDir, fileName);
-  const document = [
-    `# ${customerName} 小棉袄`,
-    '',
+  const metaLines = [
     `> 生成时间：${formatChineseDateTime(date)}`,
     `> 触发人：${requesterName || '未知'}`,
+    options.supplementalContext ? `> 本次补充背景：${options.supplementalContext}` : '',
+  ].filter(Boolean);
+  const document = [
+    `# ${beauticianName} - ${customerName} 小棉袄`,
+    '',
+    ...metaLines,
     '',
     body.trim(),
     '',
@@ -4652,9 +6795,9 @@ async function archiveXiaomianAo(customerName, body, date, requesterName) {
   return filePath;
 }
 
-async function generateXiaomianAoForCustomer(customerName, message, sender) {
+async function generateXiaomianAoForCustomer(customerName, message, sender, command = {}) {
   const outputDir = path.join(transcriptsDir, message.message_id, 'xiaomian_ao');
-  const context = await buildXiaomianAoInput(customerName, sender, message);
+  const context = await buildXiaomianAoInput(customerName, sender, message, command);
   if (!context.hasContext) {
     return {
       skipped: true,
@@ -4676,7 +6819,23 @@ async function generateXiaomianAoForCustomer(customerName, message, sender) {
   const body = cleanXiaomianAoOutput(result.text);
   if (!body) throw new Error('XIAOMIAN_AO_EMPTY_OUTPUT');
   await writeFile(path.join(outputDir, 'xiaomian_ao.md'), `${body}\n`, 'utf8');
-  const archivePath = await archiveXiaomianAo(customerName, body, messageDate(message), sender?.name || '');
+  if (context.requestText || context.supplementalContext) {
+    await writeFile(
+      path.join(outputDir, 'xiaomian_ao_request_context.txt'),
+      [
+        `本次请求原文：${context.requestText || ''}`,
+        `美容师补充的客户近况/需求：${context.supplementalContext || ''}`,
+        `是否使用本次补充：${context.hasSupplementalContext ? '是' : '否'}`,
+      ].join('\n'),
+      'utf8'
+    );
+  }
+  const requestedBeauticianName = command.beauticianName
+    || (isUsableSenderName(sender?.name, sender?.id) ? sender.name : '');
+  const archivePath = await archiveXiaomianAo(customerName, body, messageDate(message), sender?.name || '', {
+    beauticianName: requestedBeauticianName,
+    supplementalContext: context.supplementalContext,
+  });
   console.log(`小棉袄生成完成：客户=${customerName}，已保存 ${archivePath}`);
   return {
     body,
@@ -4693,7 +6852,7 @@ async function processXiaomianAoCommand(message, sender, command) {
   await replyText(message.message_id, `亲爱的，我来整理 ${command.customerName} 的小棉袄。`, sender);
   let result;
   try {
-    result = await generateXiaomianAoForCustomer(command.customerName, message, sender);
+    result = await generateXiaomianAoForCustomer(command.customerName, message, sender, command);
   } catch (error) {
     console.error(`生成 ${command.customerName} 小棉袄失败：`, error);
     await replyText(message.message_id, '亲爱的，小棉袄生成时遇到问题，我已在本地日志里记录错误。', sender);
@@ -4703,7 +6862,7 @@ async function processXiaomianAoCommand(message, sender, command) {
   if (result?.skipped && result.reason === 'no_context') {
     await replyText(
       message.message_id,
-      `亲爱的，我还没找到 ${command.customerName} 的画像或相关录音/报告。可以先处理一条包含这位客户的录音，或把客户画像补到知识库后再让我写。`,
+      `亲爱的，我还没找到 ${command.customerName} 的画像或相关录音/报告，也没有看到这条请求里有足够的客户近况。可以这样发：@AI Coach 帮我写一份${command.customerName}的小棉袄，她最近……`,
       sender
     );
     return;
@@ -4722,7 +6881,742 @@ async function processXiaomianAoCommand(message, sender, command) {
   }
 }
 
-function buildTranscriptFileName(date, senderName, originalStem) {
+function appointmentReminderEnabled() {
+  return parseBoolean(APPOINTMENT_REMINDER_ENABLED, true);
+}
+
+function isAppointmentReminderTestChat(message) {
+  const chatId = chatIdOf(message);
+  return Boolean(chatId && appointmentReminderTestChatIds.has(chatId));
+}
+
+async function resolveAppointmentReminderMentionSender(groupName, message, sender) {
+  if (isAppointmentReminderTestChat(message)) {
+    return sender?.id ? sender : null;
+  }
+  return await resolveBeauticianMentionSender(groupName);
+}
+
+function appointmentReminderDailyDir(date) {
+  return path.join(
+    SERVICE_ANALYSIS_EXPERIMENTS_DIR,
+    `${formatCompactDate(date)}${APPOINTMENT_REMINDER_DAILY_DIR_SUFFIX || '客情提醒'}`
+  );
+}
+
+async function downloadAppointmentImageResource(message, attachment, sender) {
+  const targetDir = path.join(downloadsDir, 'appointment_sheets');
+  await mkdir(targetDir, { recursive: true });
+  const timestamp = formatFileTimestamp(messageDate(message));
+  const senderName = safeNamePart(sender?.name || '发送人未知');
+  const fileName = sanitizeFileName(`${timestamp}-${senderName}-${attachment.fileName || '预约表.jpg'}`);
+  const filePath = path.join(targetDir, fileName);
+
+  for (let attempt = 1; attempt <= feishuFileDownloadMaxAttempts; attempt += 1) {
+    try {
+      await downloadMessageResourceHttp(message, attachment, filePath, attempt);
+      return filePath;
+    } catch (error) {
+      const detail = summarizeHttpError(error);
+      console.warn(
+        `预约表图片下载失败：${message.message_id}，第 ${attempt}/${feishuFileDownloadMaxAttempts} 次，${detail}`
+      );
+      if (attempt >= feishuFileDownloadMaxAttempts) {
+        throw new Error(`预约表图片下载失败，已重试 ${feishuFileDownloadMaxAttempts} 次：${detail}`);
+      }
+      await sleep(Math.min(20_000, attempt * 3_000));
+    }
+  }
+  throw new Error('APPOINTMENT_IMAGE_DOWNLOAD_FAILED');
+}
+
+function buildAppointmentExtractionInput(imagePath, message, sender) {
+  return [
+    '请读取下面本地图片路径中的内容，并判断是否为美容院每日预约登记表。',
+    '',
+    `图片路径：${imagePath}`,
+    '',
+    '背景说明：',
+    '- 这是“美丽永恒花城店预约表”一类的纸质表格照片。',
+    '- 第一行通常是美容师简称或名字，第一列通常是时间，但照片可能被遮挡或倾斜。',
+    '- 单元格里可能手写客户名、预约到店时间、项目或简单备注。',
+    '- 美容师简称映射：琴=淑琴，可=可可，妃=妃妃，靓=陈靓靓；靓靓和陈靓靓是同一个人。',
+    '- 只有清楚看见以上简称或已知姓名时，name 才填写归一后的美容师名。',
+    '- 如果表头不是以上简称、字迹模糊或你不确定，不要猜美容师名；raw_name 写看到的字，name 写“待确认”。',
+    '',
+    '识别要求：',
+    '- 只提取能从图片中看见或高度确定的信息，不要补写看不见的时间或客户。',
+    '- 如果左侧时间被遮挡，可以从单元格手写时间提取；仍不能确定则写“时间未识别”。',
+    '- 如果客户名看不清但像有效预约，可写“客户名未识别”，并在 note 说明。',
+    '- 如果不是预约表，或没有任何有效预约，is_appointment_table=false。',
+    '',
+    '只输出 JSON，不要输出 Markdown 代码围栏。',
+    'JSON 格式：',
+    '{"is_appointment_table":true,"table_date":"YYYY-MM-DD或空","source_note":"一句话说明","beauticians":[{"raw_name":"表头原文","name":"归一后的美容师名或待确认","appointments":[{"time":"到店时间或时间未识别","customer":"客户名或客户名未识别","project":"项目/备注或空","note":"识别依据或疑点","confidence":0.0}]}]}',
+    '',
+    '消息元信息：',
+    `- 飞书消息：${message.message_id}`,
+    `- 发送人：${sender?.name || '未知'}`,
+    `- 发送时间：${formatChineseDateTime(messageDate(message))}`,
+  ].join('\n');
+}
+
+function normalizeAppointmentTime(value) {
+  const text = String(value || '')
+    .replace(/[：.]/g, ':')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!text || /未识别|未知|不清/i.test(text)) return '时间未识别';
+  const match = text.match(/(?:上午|下午|晚上|中午)?\d{1,2}:\d{2}/) || text.match(/\d{1,2}点(?:半|\d{0,2}分?)?/);
+  return match?.[0] || text.slice(0, 20);
+}
+
+function normalizeAppointmentCustomer(value) {
+  const raw = String(value || '').trim();
+  if (!raw || /未识别|未知|不清|看不清|无法确认/.test(raw)) return '客户名未识别';
+  const text = normalizeEntityName(
+    raw
+      .replace(/客户[:：]?/g, '')
+      .replace(/预约|到店|时间未识别|客户名未识别|未识别|未知/g, '')
+      .replace(/[，。,.!?！？:：；;、"'“”‘’（）()[\]【】]/g, '')
+  );
+  if (!text || /未识别|未知|不清|看不清|无法确认/.test(text)) return '客户名未识别';
+  return text || '客户名未识别';
+}
+
+function normalizeAppointmentExtraction(json, fallbackDate) {
+  const groups = new Map();
+  const beauticians = Array.isArray(json?.beauticians)
+    ? json.beauticians
+    : Array.isArray(json?.groups)
+      ? json.groups
+      : [];
+
+  for (const rawGroup of beauticians) {
+    const rawName = rawGroup?.raw_name || rawGroup?.rawName || rawGroup?.name || rawGroup?.beautician || '';
+    const groupName = normalizeAppointmentBeauticianGroupName(rawName, rawGroup?.name || rawName);
+    const name = groupName.name;
+    if (!name) continue;
+    const appointments = Array.isArray(rawGroup?.appointments) ? rawGroup.appointments : [];
+    for (const rawAppointment of appointments) {
+      const customer = normalizeAppointmentCustomer(
+        rawAppointment?.customer || rawAppointment?.customer_name || rawAppointment?.name || rawAppointment?.client
+      );
+      const time = normalizeAppointmentTime(
+        rawAppointment?.time || rawAppointment?.arrival_time || rawAppointment?.appointment_time
+      );
+      const project = String(rawAppointment?.project || rawAppointment?.service || '').trim();
+      const note = String(rawAppointment?.note || rawAppointment?.memo || '').trim();
+      const confidence = Math.min(Math.max(parseNumber(rawAppointment?.confidence, 0.6), 0), 1);
+      if (customer === '客户名未识别' && time === '时间未识别') continue;
+      if (customer === '客户名未识别' && confidence < 0.35) continue;
+      if (!groups.has(name)) {
+        groups.set(name, {
+          rawName: groupName.rawName || rawName || name,
+          name,
+          unknownBeautician: groupName.unknownBeautician,
+          appointments: [],
+        });
+      }
+      groups.get(name).appointments.push({
+        customer,
+        time,
+        project,
+        note,
+        confidence,
+      });
+    }
+  }
+
+  const tableDate = parseDateFromRecordingName(json?.table_date || json?.date, fallbackDate) || fallbackDate;
+  return {
+    isAppointmentTable: json?.is_appointment_table === true || json?.isAppointmentTable === true || groups.size > 0,
+    tableDate,
+    sourceNote: String(json?.source_note || json?.note || '').trim(),
+    groups: [...groups.values()].filter((group) => group.appointments.length),
+  };
+}
+
+async function extractAppointmentTableFromImage(imagePath, message, sender) {
+  const outputDir = path.join(transcriptsDir, message.message_id, 'appointment_reminder');
+  const input = buildAppointmentExtractionInput(imagePath, message, sender);
+  console.log(`预约表识别开始：${message.message_id}，图片=${imagePath}`);
+  const result = await runCodexTextTask(
+    input,
+    outputDir,
+    'codex_appointment_extract',
+    'codex-appointment-extract',
+    {
+      timeoutMs: APPOINTMENT_REMINDER_TIMEOUT_MS,
+      reasoningEffort: APPOINTMENT_REMINDER_IMAGE_OCR_REASONING_EFFORT || 'medium',
+    }
+  );
+  const json = extractJsonFromAiOutput(result.text, '预约表识别 Codex 输出');
+  await writeFile(path.join(outputDir, 'appointment_extract.json'), `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+  const normalized = normalizeAppointmentExtraction(json, messageDate(message));
+  console.log(
+    `预约表识别完成：${message.message_id}，is=${normalized.isAppointmentTable}，美容师=${normalized.groups.length}，预约=${normalized.groups.reduce((sum, group) => sum + group.appointments.length, 0)}`
+  );
+  return normalized;
+}
+
+async function buildAppointmentCustomerContexts(appointments) {
+  const maxContextChars = Math.max(12000, parseInteger(APPOINTMENT_REMINDER_MAX_CONTEXT_CHARS, 60000));
+  const maxRelated = Math.max(1, parseInteger(APPOINTMENT_REMINDER_SEARCH_FILE_LIMIT, 6));
+  const allCustomerProfiles = await readProfileFiles(customerProfilesDir(), 10000);
+  const contexts = [];
+  const perCustomerBudget = Math.max(4000, Math.floor(maxContextChars / Math.max(appointments.length, 1)));
+
+  for (const appointment of appointments) {
+    const customerName = appointment.customer;
+    const hasIdentifiedCustomer = customerName && customerName !== '客户名未识别';
+    const matchedProfiles = hasIdentifiedCustomer
+      ? allCustomerProfiles.filter((profile) => profileMatchesEntity(profile, customerName)).slice(0, 2)
+      : [];
+    const relatedFiles = hasIdentifiedCustomer
+      ? await findRelatedTextFilesByKeyword(
+          [RAW_MATERIAL_REPO_DIR, SERVICE_ANALYSIS_EXPERIMENTS_DIR],
+          customerName,
+          { limit: maxRelated, maxCharsPerFile: 4000 }
+        )
+      : [];
+
+    contexts.push({
+      ...appointment,
+      hasProfile: matchedProfiles.length > 0,
+      profileContext: truncateText(formatProfileContext(`客户画像：${customerName}`, matchedProfiles), Math.floor(perCustomerBudget * 0.55)),
+      relatedContext: truncateText(formatRelatedFilesContext(`客户相关历史服务材料：${customerName}`, relatedFiles), Math.floor(perCustomerBudget * 0.45)),
+    });
+  }
+  return contexts;
+}
+
+function buildAppointmentReminderFallbackHtml(group, date, customerContexts) {
+  const appointmentCards = customerContexts.map((item) => {
+    const hasProfile = item.hasProfile && item.customer !== '客户名未识别';
+    const profileText = hasProfile
+      ? '已找到客户画像，请结合过往偏好与近期反馈服务，重点延续客户在意的体验点。'
+      : '暂未找到客户画像，先做好基础接待、现场反馈和服务后客情补充。';
+    const script = hasProfile
+      ? '推荐开场：姐，今天我会先根据您之前比较在意的地方重点观察，有不舒服或想加强的位置随时告诉我。'
+      : '推荐开场：姐，今天您先放松体验，过程中哪里需要调整您随时告诉我，下次我也能更贴合您的习惯来安排服务。';
+    return `
+      <section class="card">
+        <div class="time">${escapeHtmlText(item.time)}</div>
+        <h2>${escapeHtmlText(item.customer)}</h2>
+        ${item.project ? `<p class="muted">项目/备注：${escapeHtmlText(item.project)}</p>` : ''}
+        <p>${escapeHtmlText(profileText)}</p>
+        <p class="script">${escapeHtmlText(script)}</p>
+      </section>`;
+  }).join('\n');
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>客情提醒｜美容师：${escapeHtmlText(group.name)}｜日期：${escapeHtmlText(formatChineseDate(date))}</title>
+  <style>
+    body{margin:0;background:#f6f7f9;color:#1f2933;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;}
+    .page{max-width:980px;margin:0 auto;padding:52px 48px 56px;}
+    .eyebrow{display:inline-block;padding:7px 12px;border-radius:999px;background:#eef5ff;color:#345a8a;font-weight:700;font-size:14px;}
+    h1{font-size:34px;line-height:1.25;margin:18px 0 10px;letter-spacing:0;}
+    .sub{color:#697586;font-size:16px;margin-bottom:24px;}
+    .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;}
+    .card{background:#fff;border:1px solid #e4e7ec;border-radius:8px;padding:22px;box-shadow:0 8px 24px rgba(16,24,40,.06);}
+    .time{font-size:14px;font-weight:800;color:#0f766e;margin-bottom:8px;}
+    h2{font-size:24px;line-height:1.3;margin:0 0 12px;}
+    p{font-size:16px;line-height:1.75;margin:10px 0;}
+    .muted{color:#667085;}
+    .script{border-left:4px solid #2f80ed;background:#f2f7ff;padding:12px 14px;border-radius:6px;}
+  </style>
+</head>
+<body>
+  <main class="page">
+    <span class="eyebrow">客情提醒 · 今日预约</span>
+    <h1>客情提醒｜美容师：${escapeHtmlText(group.name)}｜日期：${escapeHtmlText(formatChineseDate(date))}</h1>
+    <div class="sub">预约客户 ${customerContexts.length} 位，请按到店时间提前准备。</div>
+    <div class="grid">${appointmentCards}</div>
+  </main>
+</body>
+</html>`;
+}
+
+function displayAppointmentCustomerName(name) {
+  return !name || name === '客户名未识别' ? '客户名待确认' : name;
+}
+
+function displayAppointmentTime(time) {
+  return !time || time === '时间未识别' ? '时间待确认' : time;
+}
+
+function appointmentContextText(item) {
+  return `${item.profileContext || ''}\n${item.relatedContext || ''}`;
+}
+
+function deriveAppointmentServiceNote(item) {
+  if (!item.hasProfile || item.customer === '客户名未识别') {
+    return '暂无历史客情，先确认今天状态、力度和重点部位。';
+  }
+
+  const text = appointmentContextText(item);
+  const points = [];
+  if (/敏感|泛红|刺|干|补水|晒|舒缓|红血丝/.test(text)) points.push('皮肤感受');
+  if (/肩颈|腰|背|酸|累|疲劳|拨筋|手法/.test(text)) points.push('身体反馈');
+  if (/睡眠|失眠|早醒|眼|疲惫/.test(text)) points.push('睡眠与眼部疲劳');
+  if (/孩子|家庭|出行|旅行|工作|通勤/.test(text)) points.push('近况关心');
+  if (!points.length) return '已有客情沉淀，先复述上次重点，再确认今天状态。';
+  return `重点留意${points.slice(0, 2).join('、')}，开场先确认今天状态。`;
+}
+
+function deriveAppointmentScript(item) {
+  if (!item.hasProfile || item.customer === '客户名未识别') {
+    return '姐，今天我先确认一下您最想放松或改善的位置，过程中力度和感受您随时告诉我。';
+  }
+  const text = appointmentContextText(item);
+  if (/敏感|泛红|刺|干|补水|晒|舒缓|红血丝/.test(text)) {
+    return '姐，今天我先看看您皮肤的干敏和舒适度，护理过程中有刺感或不舒服随时告诉我。';
+  }
+  if (/肩颈|腰|背|酸|累|疲劳|拨筋|手法/.test(text)) {
+    return '姐，今天我先帮您确认肩颈和身体哪里最紧，力度按您舒服的节奏来。';
+  }
+  if (/睡眠|失眠|早醒|眼|疲惫/.test(text)) {
+    return '姐，今天我会多留意眼周和放松感，您最近休息状态怎么样也可以跟我说说。';
+  }
+  return '姐，今天我先按您之前比较在意的地方重点看一下，过程中哪里需要调整您随时告诉我。';
+}
+
+function buildAppointmentReminderBoardHtml(groups, date, preparedGroups) {
+  const totalAppointments = preparedGroups.reduce((sum, group) => sum + group.customerContexts.length, 0);
+  const sections = preparedGroups.map((group) => {
+    const rows = group.customerContexts.map((item) => {
+      const serviceNote = deriveAppointmentServiceNote(item);
+      const script = deriveAppointmentScript(item);
+      const project = item.project ? `<span class="pill">备注：${escapeHtmlText(item.project)}</span>` : '';
+      const uncertain = item.customer === '客户名未识别' || item.time === '时间未识别'
+        ? '<span class="warn">待确认</span>'
+        : '';
+      return `
+        <div class="appt-row">
+          <div class="time">${escapeHtmlText(displayAppointmentTime(item.time))}</div>
+          <div class="main">
+            <div class="customer-line">
+              <strong>${escapeHtmlText(displayAppointmentCustomerName(item.customer))}</strong>
+              ${project}
+              ${uncertain}
+            </div>
+            <div class="tips">
+              <span>注意：${escapeHtmlText(serviceNote)}</span>
+              <span>话术：${escapeHtmlText(script)}</span>
+            </div>
+          </div>
+        </div>`;
+    }).join('\n');
+    const title = group.unknownBeautician
+      ? `表头待确认（识别：${group.rawName}）`
+      : group.name;
+    const subtitle = group.unknownBeautician
+      ? '请店长确认该列对应美容师'
+      : `${group.customerContexts.length} 位预约客户`;
+    return `
+      <section class="beautician-card ${group.unknownBeautician ? 'unknown' : ''}">
+        <div class="section-head">
+          <h2>${escapeHtmlText(title)}</h2>
+          <span>${escapeHtmlText(subtitle)}</span>
+        </div>
+        <div class="rows">${rows}</div>
+      </section>`;
+  }).join('\n');
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>客情提醒｜${escapeHtmlText(formatChineseDate(date))}</title>
+  <style>
+    *{box-sizing:border-box}
+    html,body{margin:0;background:#f7f2ec;color:#25211d;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:0}
+    .page{width:1080px;margin:0 auto;padding:28px}
+    .panel{background:#fffdfb;border:1px solid #eadfd2;border-radius:8px;box-shadow:0 10px 30px rgba(49,36,23,.08);padding:28px 30px 30px}
+    .header{display:flex;justify-content:space-between;gap:20px;align-items:flex-start;border-bottom:1px solid #eee4da;padding-bottom:18px;margin-bottom:18px}
+    .eyebrow{display:inline-block;font-size:13px;font-weight:800;color:#8b5e35;background:#f3e7d8;border-radius:999px;padding:6px 10px;margin-bottom:10px}
+    h1{font-size:30px;line-height:1.22;margin:0 0 8px;font-weight:900}
+    .meta{font-size:15px;color:#746a60;line-height:1.6}
+    .summary{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+    .summary span{background:#f8f4ef;border:1px solid #eadfd2;border-radius:999px;padding:8px 12px;font-size:14px;font-weight:700;color:#6d5843}
+    .beautician-card{border:1px solid #eadfd2;border-radius:8px;background:#fff;margin-top:14px;overflow:hidden}
+    .beautician-card.unknown{border-style:dashed;background:#fffefa}
+    .section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;background:#fbf7f2;border-bottom:1px solid #eadfd2;padding:14px 18px}
+    h2{font-size:22px;line-height:1.25;margin:0;font-weight:900}
+    .section-head span{font-size:13px;color:#8a7a69;font-weight:700}
+    .rows{padding:4px 0}
+    .appt-row{display:grid;grid-template-columns:96px minmax(0,1fr);gap:14px;padding:13px 18px;border-top:1px solid #f0e8df}
+    .appt-row:first-child{border-top:0}
+    .time{font-size:18px;font-weight:900;color:#8b5e35;white-space:nowrap;padding-top:2px}
+    .customer-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+    .customer-line strong{font-size:18px}
+    .pill,.warn{font-size:12px;font-weight:800;border-radius:999px;padding:4px 8px}
+    .pill{background:#f2eee9;color:#7a6550}
+    .warn{background:#fff4d9;color:#9a6500}
+    .tips{display:grid;grid-template-columns:1fr;gap:4px;color:#4f463e;font-size:15px;line-height:1.55}
+    .footer{border-top:1px solid #eee4da;margin-top:18px;padding-top:14px;color:#8a7a69;font-size:13px;display:flex;justify-content:space-between;gap:16px}
+  </style>
+</head>
+<body>
+  <main class="page">
+    <div class="panel">
+      <header class="header">
+        <div>
+          <div class="eyebrow">美丽永恒花城店 · 今日客情</div>
+          <h1>客情提醒｜${escapeHtmlText(formatChineseDate(date))}</h1>
+          <div class="meta">按预约表识别生成，信息不清处已标注“待确认”。</div>
+        </div>
+        <div class="summary">
+          <span>美容师 ${groups.length} 位</span>
+          <span>预约 ${totalAppointments} 条</span>
+        </div>
+      </header>
+      ${sections}
+      <footer class="footer">
+        <span>提醒内容仅供店内接待参考，客户客情不足时请以现场确认和服务反馈为准。</span>
+        <strong>客情提醒</strong>
+      </footer>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+function appointmentBeauticianDisplayName(group) {
+  if (!group?.unknownBeautician) return group?.name || '美容师待确认';
+  return `表头待确认（识别：${group.rawName || '未识别'}）`;
+}
+
+function buildAppointmentReminderSingleHtml(group, date, customerContexts) {
+  const rows = customerContexts.map((item) => {
+    const serviceNote = deriveAppointmentServiceNote(item);
+    const script = deriveAppointmentScript(item);
+    const project = item.project ? `<span class="pill">备注：${escapeHtmlText(item.project)}</span>` : '';
+    const uncertain = item.customer === '客户名未识别' || item.time === '时间未识别'
+      ? '<span class="warn">待确认</span>'
+      : '';
+    return `
+      <section class="appt-card">
+        <div class="topline">
+          <div>
+            <span class="time">${escapeHtmlText(displayAppointmentTime(item.time))}</span>
+            <h2>${escapeHtmlText(displayAppointmentCustomerName(item.customer))}</h2>
+          </div>
+          <div class="badges">${project}${uncertain}</div>
+        </div>
+        <div class="tip-row">
+          <strong>服务注意</strong>
+          <span>${escapeHtmlText(serviceNote)}</span>
+        </div>
+        <div class="tip-row">
+          <strong>推荐话术</strong>
+          <span>${escapeHtmlText(script)}</span>
+        </div>
+      </section>`;
+  }).join('\n');
+  const displayName = appointmentBeauticianDisplayName(group);
+  const unknownNote = group.unknownBeautician
+    ? '<div class="notice">表头识别不确定，请店长确认这列对应的美容师后再执行。</div>'
+    : '';
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>客情提醒｜美容师：${escapeHtmlText(displayName)}｜日期：${escapeHtmlText(formatChineseDate(date))}</title>
+  <style>
+    *{box-sizing:border-box}
+    html,body{margin:0;background:#f7f2ec;color:#25211d;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:0}
+    .page{width:920px;margin:0 auto;padding:24px}
+    .panel{background:#fffdfb;border:1px solid #eadfd2;border-radius:8px;box-shadow:0 10px 28px rgba(49,36,23,.08);padding:26px 28px 28px}
+    .header{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;border-bottom:1px solid #eee4da;padding-bottom:16px;margin-bottom:16px}
+    .eyebrow{display:inline-block;font-size:13px;font-weight:800;color:#8b5e35;background:#f3e7d8;border-radius:999px;padding:6px 10px;margin-bottom:10px}
+    h1{font-size:28px;line-height:1.26;margin:0 0 8px;font-weight:900}
+    .meta{font-size:15px;color:#746a60}
+    .count{white-space:nowrap;background:#f8f4ef;border:1px solid #eadfd2;border-radius:999px;padding:8px 12px;font-size:14px;font-weight:800;color:#6d5843}
+    .notice{border:1px dashed #e7b56b;background:#fff8e8;color:#8a5a15;border-radius:8px;padding:11px 13px;font-size:14px;font-weight:700;margin-bottom:12px}
+    .appt-card{border:1px solid #eadfd2;border-radius:8px;background:#fff;margin-top:12px;padding:16px 18px}
+    .topline{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;border-bottom:1px solid #f0e8df;padding-bottom:10px;margin-bottom:10px}
+    .time{display:inline-block;font-size:18px;font-weight:900;color:#8b5e35;margin-bottom:5px}
+    h2{font-size:23px;line-height:1.25;margin:0;font-weight:900}
+    .badges{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+    .pill,.warn{font-size:12px;font-weight:800;border-radius:999px;padding:4px 8px}
+    .pill{background:#f2eee9;color:#7a6550}
+    .warn{background:#fff4d9;color:#9a6500}
+    .tip-row{display:grid;grid-template-columns:86px minmax(0,1fr);gap:10px;padding:7px 0;font-size:15px;line-height:1.55}
+    .tip-row strong{color:#8b5e35}
+    .footer{border-top:1px solid #eee4da;margin-top:16px;padding-top:12px;color:#8a7a69;font-size:13px;text-align:right}
+  </style>
+</head>
+<body>
+  <main class="page">
+    <div class="panel">
+      <header class="header">
+        <div>
+          <div class="eyebrow">美丽永恒花城店 · 客情提醒</div>
+          <h1>客情提醒｜美容师：${escapeHtmlText(displayName)}</h1>
+          <div class="meta">日期：${escapeHtmlText(formatChineseDate(date))}，请按到店时间提前确认接待重点。</div>
+        </div>
+        <div class="count">${customerContexts.length} 位客户</div>
+      </header>
+      ${unknownNote}
+      ${rows}
+      <footer class="footer">仅供店内接待参考，客情不足时以现场确认和服务反馈为准。</footer>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+async function generateAppointmentReminderBoard(extraction, message) {
+  const outputDir = path.join(transcriptsDir, message.message_id, 'appointment_reminder');
+  await mkdir(outputDir, { recursive: true });
+  const preparedGroups = [];
+  for (const group of extraction.groups) {
+    preparedGroups.push({
+      ...group,
+      customerContexts: await buildAppointmentCustomerContexts(group.appointments),
+    });
+  }
+  const baseName = safeNamePart(`${formatFileTimestamp(extraction.tableDate)}-预约表-客情提醒`, '客情提醒');
+  const htmlPath = path.join(outputDir, `${baseName}.html`);
+  const screenshotPath = path.join(outputDir, `${baseName}.jpg`);
+  const html = buildAppointmentReminderBoardHtml(extraction.groups, extraction.tableDate, preparedGroups);
+  await writeFile(htmlPath, html, 'utf8');
+  await screenshotHtml(htmlPath, screenshotPath, { compact: true });
+  console.log(`客情提醒总览截图完成：${screenshotPath}`);
+  return {
+    htmlPath,
+    screenshotPath,
+    preparedGroups,
+  };
+}
+
+async function buildAppointmentReminderInput(group, date, customerContexts) {
+  const promptText = await readFile(APPOINTMENT_REMINDER_PROMPT_PATH, 'utf8');
+  const beauticianProfiles = (await readProfileFiles(beauticianProfilesDir(), 10000))
+    .filter((profile) => profileMatchesEntity(profile, group.name));
+  const appointmentsJson = customerContexts.map((item) => ({
+    time: item.time,
+    customer: item.customer,
+    project: item.project,
+    note: item.note,
+    confidence: item.confidence,
+    has_customer_profile: item.hasProfile,
+  }));
+  const profileContext = [
+    formatProfileContext(`美容师画像：${group.name}`, beauticianProfiles),
+    '',
+    ...customerContexts.map((item) => [
+      `--- ${item.customer} 上下文 ---`,
+      item.profileContext,
+      '',
+      item.relatedContext,
+    ].join('\n')),
+  ].join('\n');
+
+  return [
+    '请根据下面的客情提醒 Prompt、预约信息和客户画像，为指定美容师生成一张可截图发送到飞书群的 HTML 客情提醒。',
+    '',
+    '只输出完整 HTML，不要输出 Markdown 代码围栏，不要解释。',
+    '',
+    '本次元信息：',
+    `- 美容师：${group.name}`,
+    `- 日期：${formatChineseDate(date)}`,
+    `- 标题：客情提醒｜美容师：${group.name}｜日期：${formatChineseDate(date)}`,
+    '',
+    '预约信息 JSON：',
+    JSON.stringify(appointmentsJson, null, 2),
+    '',
+    '关键要求：',
+    '- 只针对这位美容师输出，不要写其他美容师。',
+    '- 每个客户控制 3 个短点：到店时间、服务注意点、推荐沟通话术。',
+    '- 如果客户没有画像，不要编造性格、身体情况、项目偏好，只提醒到店时间，并提醒美容师做好现场反馈和客情补充。',
+    '- 禁止出现“录音、录制、录一下、记录沟通音频”等字样。',
+    '- 页面主标题必须包含美容师名和日期。',
+    '- HTML 视觉风格要简洁、温暖、专业，适合店长和美容师快速扫读。',
+    '',
+    '--- 客情提醒 Prompt ---',
+    promptText,
+    '',
+    '--- 客户画像与相关材料 ---',
+    truncateText(profileContext, APPOINTMENT_REMINDER_MAX_CONTEXT_CHARS),
+  ].join('\n');
+}
+
+async function generateAppointmentReminderForBeautician(group, date, message) {
+  const outputDir = path.join(transcriptsDir, message.message_id, 'appointment_reminder');
+  await mkdir(outputDir, { recursive: true });
+  const customerContexts = await buildAppointmentCustomerContexts(group.appointments);
+  const baseName = safeNamePart(`${formatFileTimestamp(date)}-${group.name}-客情提醒`, '客情提醒');
+  const htmlPath = path.join(outputDir, `${baseName}.html`);
+  const screenshotPath = path.join(outputDir, `${baseName}.jpg`);
+  console.log(`客情提醒生成开始：美容师=${group.name}，预约=${group.appointments.length}`);
+  const html = buildAppointmentReminderSingleHtml(group, date, customerContexts);
+
+  await writeFile(htmlPath, html, 'utf8');
+  await screenshotHtml(htmlPath, screenshotPath, { compact: true });
+  console.log(`客情提醒截图完成：美容师=${group.name}，${screenshotPath}`);
+  return {
+    group,
+    htmlPath,
+    screenshotPath,
+  };
+}
+
+async function archiveAppointmentReminderArtifacts(results, date, senderName) {
+  const targetDir = appointmentReminderDailyDir(date);
+  await mkdir(targetDir, { recursive: true });
+  const copiedPaths = [];
+  for (const result of results) {
+    copiedPaths.push(await copyRawMaterialFile(result.htmlPath, targetDir));
+    copiedPaths.push(await copyRawMaterialFile(result.screenshotPath, targetDir));
+  }
+  return await syncBl71ArtifactsToGithub(copiedPaths, date, senderName, '预约表客情提醒');
+}
+
+async function resolveAppointmentReminderMentionSenders(groups, message, sender) {
+  if (isAppointmentReminderTestChat(message)) {
+    return sender?.id ? [sender] : [];
+  }
+  const senders = [];
+  const seenIds = new Set();
+  for (const group of groups) {
+    if (group.unknownBeautician) continue;
+    const mentionSender = await resolveBeauticianMentionSender(group.name);
+    if (!mentionSender?.id || seenIds.has(mentionSender.id)) continue;
+    seenIds.add(mentionSender.id);
+    senders.push(mentionSender);
+  }
+  return senders;
+}
+
+function mentionTextForSenders(senders) {
+  const seenIds = new Set();
+  return senders
+    .filter((sender) => {
+      if (!sender?.id || seenIds.has(sender.id)) return false;
+      seenIds.add(sender.id);
+      return true;
+    })
+    .map(atUser)
+    .filter(Boolean)
+    .join(' ');
+}
+
+async function processAppointmentSheetMessage(message, sender) {
+  if (!appointmentReminderEnabled()) return false;
+  const attachment = getAppointmentImageAttachment(message);
+  if (!attachment) return false;
+  const imageDedupeKey = attachment.fileKey ? `appointment-image:${attachment.fileKey}` : '';
+  if (imageDedupeKey && appointmentReminderImageKeys.has(imageDedupeKey)) {
+    console.log(`跳过重复预约表图片事件：${message.message_id}，image_key=${attachment.fileKey}`);
+    return true;
+  }
+  if (isProcessedMessageRecorded(message.message_id) || isRecentlyCompletedProcessing(message.message_id)) {
+    console.log(`跳过重复预约表处理：${message.message_id} 已处理。`);
+    return true;
+  }
+
+  if (imageDedupeKey) appointmentReminderImageKeys.add(imageDedupeKey);
+  try {
+    const imagePath = await downloadAppointmentImageResource(message, attachment, sender);
+    await replyTextOrSendToChat(message, '亲爱的，预约表我已收到，我马上识别并整理客情提醒。', sender);
+    const extraction = await extractAppointmentTableFromImage(imagePath, message, sender);
+    if (!extraction.isAppointmentTable) {
+      console.log(`图片不是预约表，跳过：${message.message_id}`);
+      if (imageDedupeKey) appointmentReminderImageKeys.delete(imageDedupeKey);
+      return false;
+    }
+    if (!extraction.groups.length) {
+      await replyTextOrSendToChat(
+        message,
+        '亲爱的，我看到了预约表，但没有稳定识别到客户和到店时间。建议重新拍一张包含表头和左侧时间的照片。',
+        sender
+      );
+      if (imageDedupeKey) appointmentReminderImageKeys.delete(imageDedupeKey);
+      return true;
+    }
+
+    const appointmentCount = extraction.groups.reduce((sum, group) => sum + group.appointments.length, 0);
+    await replyTextOrSendToChat(
+      message,
+      `亲爱的，我识别到 ${extraction.groups.length} 位美容师、${appointmentCount} 条预约，正在生成客情提醒。`,
+      sender
+    );
+
+    const isTestChat = isAppointmentReminderTestChat(message);
+    if (isTestChat) {
+      console.log(
+        `预约表测试群模式启用：chat_id=${chatIdOf(message)}，所有客情提醒将 @ 发图人 ${sender?.name || '未知'}。`
+      );
+    }
+
+    const results = [];
+    const unresolvedMentionGroups = [];
+    for (const group of extraction.groups) {
+      const result = await generateAppointmentReminderForBeautician(group, extraction.tableDate, message);
+      results.push(result);
+      const mentionSender = group.unknownBeautician
+        ? null
+        : await resolveAppointmentReminderMentionSender(group.name, message, sender);
+      const mentionText = mentionSender ? atUser(mentionSender) : '';
+      if (!mentionSender && !group.unknownBeautician && !isTestChat) {
+        unresolvedMentionGroups.push(group.name);
+      }
+      const displayName = appointmentBeauticianDisplayName(group);
+      const body = group.unknownBeautician
+        ? `亲爱的，${displayName} 的客情提醒已整理，但表头美容师需要确认。`
+        : `亲爱的，${group.name} 的客情提醒已整理，请查收。`;
+      await replyTextOrSendToChat(
+        message,
+        [mentionText, body].filter(Boolean).join(' '),
+        null
+      );
+      await replyImageOrSendToChat(message, result.screenshotPath);
+    }
+
+    if (unresolvedMentionGroups.length) {
+      console.warn(`以下美容师未能解析到可 @ 的飞书 open_id：${unresolvedMentionGroups.join('、')}`);
+    }
+
+    void enqueueGithubSync('客情提醒 GitHub 归档', async () => {
+      const gitResult = await archiveAppointmentReminderArtifacts(results, extraction.tableDate, sender?.name || '未知');
+      if (gitResult.pushed) {
+        console.log('客情提醒已后台上传到 GitHub。');
+      } else if (gitResult.committed) {
+        console.log('客情提醒已后台提交到 GitHub 仓库本地分支。');
+      } else {
+        console.log(`客情提醒 GitHub 归档无新增变更：${gitResult.reason || 'unknown'}`);
+      }
+      return gitResult;
+    });
+    await markProcessingCompleted(message.message_id, {
+      kind: 'appointment_reminder',
+      senderName: sender?.name || '',
+      label: '预约表客情提醒',
+    });
+    return true;
+  } catch (error) {
+    if (imageDedupeKey) appointmentReminderImageKeys.delete(imageDedupeKey);
+    throw error;
+  }
+}
+
+function buildTranscriptFileName(date, senderName, originalStem, options = {}) {
+  if (normalizeAnalysisType(options.analysisType) === ANALYSIS_TYPE_SERVICE) {
+    return `${buildCustomerServiceFileBase(
+      date,
+      options.beauticianName || senderName,
+      options.customerName,
+      originalStem,
+      '逐字稿'
+    )}.txt`;
+  }
   const timestamp = formatFileTimestamp(date);
   const base = safeNamePart(`${timestamp}-${senderName}-${originalStem}-逐字稿`, '逐字稿');
   return `${base}.txt`;
@@ -4791,13 +7685,42 @@ async function replyImage(messageId, imagePath) {
   });
 }
 
+async function sendImageToChat(chatId, imagePath) {
+  if (!chatId) throw new Error('CHAT_ID_MISSING');
+  const imageKey = await uploadImImage(imagePath);
+  await client.im.v1.message.create({
+    params: { receive_id_type: 'chat_id' },
+    data: {
+      receive_id: chatId,
+      msg_type: 'image',
+      content: JSON.stringify({ image_key: imageKey }),
+    },
+  });
+}
+
+async function replyImageOrSendToChat(message, imagePath) {
+  try {
+    await replyImage(message.message_id, imagePath);
+  } catch (error) {
+    if (!isFeishuMessageWithdrawnError(error)) throw error;
+    const chatId = chatIdOf(message);
+    console.warn(`原消息已撤回，改为直接发送图片到群：${message.message_id} -> ${chatId || 'no-chat'}`);
+    await sendImageToChat(chatId, imagePath);
+  }
+}
+
 function contentTypeFor(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   const types = {
     '.aac': 'audio/aac',
     '.avi': 'video/x-msvideo',
+    '.bmp': 'image/bmp',
     '.flv': 'video/x-flv',
     '.flac': 'audio/flac',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
+    '.jpeg': 'image/jpeg',
+    '.jpg': 'image/jpeg',
     '.m4a': 'audio/mp4',
     '.mkv': 'video/x-matroska',
     '.mov': 'video/quicktime',
@@ -4805,9 +7728,11 @@ function contentTypeFor(filePath) {
     '.mp4': 'video/mp4',
     '.ogg': 'audio/ogg',
     '.opus': 'audio/ogg',
+    '.png': 'image/png',
     '.txt': 'text/plain; charset=utf-8',
     '.wav': 'audio/wav',
     '.webm': 'audio/webm',
+    '.webp': 'image/webp',
     '.wmv': 'video/x-ms-wmv',
   };
   return types[ext] || 'application/octet-stream';
@@ -4978,6 +7903,76 @@ async function downloadFeishuTranscriptDocument(documentShare, messageId, option
   };
 }
 
+async function findExistingTranscriptArtifact(messageId) {
+  const outputDir = path.join(transcriptsDir, messageId);
+  const rawJsonPath = path.join(outputDir, 'transcript_raw.json');
+  const preferredPath = path.join(outputDir, 'transcript.txt');
+  const preferredText = await readFileIfExists(preferredPath, 'utf8');
+  if (preferredText.trim()) {
+    return { outputDir, transcriptPath: preferredPath, rawJsonPath };
+  }
+
+  let entries = [];
+  try {
+    entries = await readdir(outputDir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+
+  const namedTranscript = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('-逐字稿.txt'))
+    .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'))
+    .at(-1);
+  if (!namedTranscript) return null;
+  const transcriptPath = path.join(outputDir, namedTranscript.name);
+  const transcriptText = await readFileIfExists(transcriptPath, 'utf8');
+  if (!transcriptText.trim()) return null;
+  return { outputDir, transcriptPath, rawJsonPath };
+}
+
+async function processExistingTranscriptMessage(message, sender, options = {}) {
+  const taskContext = options.taskContext;
+  throwIfProcessingTaskExpired(taskContext, 'analysis_only_start');
+  const artifact = await findExistingTranscriptArtifact(message.message_id);
+  if (!artifact) {
+    throw new Error(`EXISTING_TRANSCRIPT_NOT_FOUND:${message.message_id}`);
+  }
+
+  const rawJsonText = await readFileIfExists(artifact.rawJsonPath, 'utf8');
+  const rawPayload = parseJson(rawJsonText, null);
+  const transcriptText = String(
+    rawPayload?.artifacts?.transcript
+      || rawPayload?.raw_asr?.transcript
+      || await readFile(artifact.transcriptPath, 'utf8')
+  ).trim();
+  if (!transcriptText) {
+    throw new Error(`EXISTING_TRANSCRIPT_EMPTY:${message.message_id}`);
+  }
+
+  const attachment = getAttachment(message);
+  const originalStem = stemOf(attachment?.fileName || '录音');
+  const recordedAt = extractRecordingDateFromTranscriptText(transcriptText, messageDate(message)) || messageDate(message);
+  console.log(
+    `复用已有逐字稿重新分析：${message.message_id}，文件名=${originalStem}，来源=${artifact.transcriptPath}`
+  );
+
+  await processCompletedTranscription({
+    message,
+    sender,
+    transcription: {
+      text: `${transcriptText}\n`,
+      outputDir: artifact.outputDir,
+      rawJsonPath: artifact.rawJsonPath,
+    },
+    originalStem,
+    audioDate: recordedAt,
+    audioPath: null,
+    taskContext,
+    analysisTypeOverride: options.analysisTypeOverride || '',
+  });
+}
+
 async function processAudioMessage(message, sender, options = {}) {
   const taskContext = options.taskContext;
   const attachment = getAttachment(message);
@@ -4995,12 +7990,12 @@ async function processAudioMessage(message, sender, options = {}) {
   console.log(`已下载到 ${filePath}，大小 ${fileStat.size} bytes`);
 
   if (TRANSCRIBE_PROVIDER === 'openai' && fileStat.size > OPENAI_UPLOAD_LIMIT_BYTES) {
-    await replyText(
-      message.message_id,
+    await replyAudioProcessingFailureAndThrow(
+      message,
       '这条录音已经下载成功，但超过 OpenAI 单次上传大小限制。后续需要加一个自动切分步骤再转写。',
-      sender
+      sender,
+      options
     );
-    return;
   }
 
   let transcription;
@@ -5011,79 +8006,79 @@ async function processAudioMessage(message, sender, options = {}) {
   } catch (error) {
     if (isProcessingTaskTimeoutError(error)) throw error;
     if (error.message === 'OPENAI_API_KEY_MISSING') {
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         '录音已经下载成功。本地还没配置 OpenAI API Key，填好 .env 里的 OPENAI_API_KEY 后重启机器人，就可以自动转写。',
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message?.startsWith('VOLCENGINE_CONFIG_MISSING:')) {
       const missing = error.message.split(':')[1];
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         `录音已经下载成功，但豆包语音妙记配置还没填完整，缺少：${missing}。`,
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message?.startsWith('VOLCENGINE_CONFIG_INVALID:')) {
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         `录音已经下载成功，但豆包语音妙记配置不正确：${error.message.split(':')[1]}。`,
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message?.startsWith('FEISHU_MINUTES_CONFIG_MISSING:')) {
       const missing = error.message.split(':')[1];
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         `录音已经下载成功，但飞书妙记用户授权还没配置完整，缺少：${missing}。请先在电脑上运行 npm run auth:feishu-minutes 完成授权。`,
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message?.startsWith('FEISHU_MINUTES_FILE_TOO_LARGE:')) {
       const [, size, maxBytes] = error.message.split(':');
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         `录音已经下载成功，但文件太大，超过飞书妙记当前上传限制：${size} bytes / ${maxBytes} bytes。`,
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message === 'FEISHU_MINUTES_WEB_COOKIE_MISSING') {
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         '录音已经下载成功，但大文件需要走飞书妙记网页端原文件上传链路。请先在 .env 配置 FEISHU_MINUTES_WEB_COOKIE 后重启机器人。',
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message === 'FEISHU_MINUTES_WEB_COOKIE_MISSING_BV_CSRF_TOKEN') {
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         '录音已经下载成功，但 FEISHU_MINUTES_WEB_COOKIE 里缺少 bv_csrf_token，请从飞书妙记网页请求里复制完整 cookie。',
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (error.message === 'FEISHU_MINUTES_WEB_QUOTA_EXCEEDED') {
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         '录音已经下载成功，但飞书妙记网页端提示妙记空间额度不足，请清理妙记空间后再处理。',
-        sender
+        sender,
+        options
       );
-      return;
     }
     if (Number(error?.feishuCode) === 1061043) {
-      await replyText(
-        message.message_id,
+      await replyAudioProcessingFailureAndThrow(
+        message,
         '录音已经下载成功，但飞书云空间仍提示文件超过上传限制。我已在本地日志里记录错误；大文件需要配置 FEISHU_MINUTES_WEB_COOKIE 后走飞书妙记网页端原文件上传链路。',
-        sender
+        sender,
+        options
       );
-      return;
     }
     throw error;
   }
@@ -5096,6 +8091,7 @@ async function processAudioMessage(message, sender, options = {}) {
     audioDate: messageDate(message),
     audioPath: filePath,
     taskContext,
+    analysisTypeOverride: options.analysisTypeOverride || '',
   });
 }
 
@@ -5152,6 +8148,7 @@ async function processFeishuMinutesShareMessage(message, sender, options = {}) {
     audioDate: messageDate(message),
     audioPath: null,
     taskContext,
+    analysisTypeOverride: options.analysisTypeOverride || '',
   });
   return true;
 }
@@ -5203,8 +8200,27 @@ async function processTranscriptDocumentMessage(message, sender, options = {}) {
     audioDate: transcription.recordedAt || messageDate(message),
     audioPath: null,
     taskContext,
+    analysisTypeOverride: options.analysisTypeOverride || '',
   });
   return true;
+}
+
+function enqueueRawMaterialArchiveGithubSync(rawMaterialArchivePromise, date, senderName, originalStem) {
+  return enqueueGithubSync('逐字稿 GitHub 归档', async () => {
+    const rawMaterialArchive = await rawMaterialArchivePromise;
+    const rawMaterialError = rawMaterialArchive?.error || null;
+    const rawMaterialResult = rawMaterialError ? null : rawMaterialArchive;
+    if (rawMaterialError) {
+      console.error('逐字稿未能复制到 GitHub 工程目录，跳过本次逐字稿归档推送。');
+      return { committed: false, pushed: false, reason: 'raw_material_copy_failed' };
+    }
+    const copiedPaths = rawMaterialResult?.copiedPaths || [];
+    if (!copiedPaths.length) {
+      console.error('逐字稿 GitHub 归档没有可提交文件，跳过本次推送。');
+      return { committed: false, pushed: false, reason: 'no_paths' };
+    }
+    return await syncBl71ArtifactsToGithub(copiedPaths, date, senderName, originalStem);
+  });
 }
 
 async function processCompletedTranscription({
@@ -5215,6 +8231,7 @@ async function processCompletedTranscription({
   audioDate,
   audioPath = null,
   taskContext = null,
+  analysisTypeOverride = '',
 }) {
   throwIfProcessingTaskExpired(taskContext, 'transcription_complete');
   const text = transcription.text || '';
@@ -5223,34 +8240,94 @@ async function processCompletedTranscription({
     return;
   }
 
-  const senderName = safeNamePart(sender?.name);
-  const transcriptFileName = buildTranscriptFileName(audioDate, senderName, originalStem);
+  const recordingNameMeta = resolveRecordingNameMetadata(originalStem, audioDate, audioPath);
+  const resolvedSenderName = isUsableSenderName(sender?.name, sender?.id) ? sender.name : '';
+  const beauticianName = canonicalBeauticianName(recordingNameMeta.beauticianName || resolvedSenderName) || '美容师未识别';
+  const fallbackCustomerName = inferSingleCustomerNameFromRecordingStem(originalStem);
+  const customerName = recordingNameMeta.customerName || fallbackCustomerName || '';
+  const reportTitleDate = recordingNameMeta.date || audioDate;
+  const senderName = safeNamePart(beauticianName);
+  if (String(recordingNameMeta.source || '').startsWith('recording_name') || fallbackCustomerName) {
+    console.log(
+      `已从录音文件名识别美容师/客户：${recordingNameMeta.matchedStem || originalStem} -> 美容师=${recordingNameMeta.beauticianName || ''}，客户=${customerName}`
+    );
+  }
+  let transcriptFileName = buildTranscriptFileName(audioDate, senderName, originalStem);
   const transcriptDocument = await buildTranscriptDocument(transcription, text, audioDate);
-  const transcriptPath = await saveTranscript(message.message_id, transcriptDocument, transcriptFileName);
+  let transcriptPath = await saveTranscript(message.message_id, transcriptDocument, transcriptFileName);
   throwIfProcessingTaskExpired(taskContext, 'transcript_save');
   if (transcription.outputDir) {
     await writeFile(path.join(transcription.outputDir, transcriptFileName), transcriptDocument, 'utf8');
   }
   console.log(`逐字稿已保存到 ${transcriptPath}`);
 
-  const rawMaterialArchivePromise = archiveRawMaterial(
+  let analysisProfile = analysisProfileForType(ANALYSIS_TYPE_SERVICE);
+  if (serviceAnalysisEnabled()) {
+    throwIfProcessingTaskExpired(taskContext, 'recording_type');
+    const recordingTypeDecision = await detectRecordingType(
+      transcriptPath,
+      audioDate,
+      senderName,
+      originalStem,
+      message.message_id,
+      { taskContext, analysisTypeOverride }
+    );
+    const recordingType = normalizeAnalysisType(recordingTypeDecision.type);
+    console.log(
+      `录音类型识别结果：${formatAnalysisTypeLabel(recordingType)}，source=${recordingTypeDecision.source || '-'}，confidence=${recordingTypeDecision.confidence ?? '-'}，message=${message.message_id}`
+    );
+
+    if (recordingType === ANALYSIS_TYPE_SERVICE) {
+      const serviceTranscriptFileName = buildTranscriptFileName(
+        audioDate,
+        senderName,
+        originalStem,
+        {
+          analysisType: ANALYSIS_TYPE_SERVICE,
+          beauticianName,
+          customerName,
+        }
+      );
+      if (serviceTranscriptFileName !== transcriptFileName) {
+        const serviceTranscriptPath = path.join(transcriptsDir, serviceTranscriptFileName);
+        await rename(transcriptPath, serviceTranscriptPath);
+        if (transcription.outputDir) {
+          const oldOutputPath = path.join(transcription.outputDir, transcriptFileName);
+          const newOutputPath = path.join(transcription.outputDir, serviceTranscriptFileName);
+          await rename(oldOutputPath, newOutputPath);
+        }
+        transcriptPath = serviceTranscriptPath;
+        transcriptFileName = serviceTranscriptFileName;
+        console.log(`服务客户相关逐字稿已按美容师/客户命名：${transcriptFileName}`);
+      }
+    }
+
+    if (![ANALYSIS_TYPE_SERVICE, ANALYSIS_TYPE_DAILY_REVIEW].includes(recordingType)) {
+      const rawMaterialArchivePromise = createRawMaterialArchivePromise({
+        audioPath,
+        transcriptPath,
+        audioDate,
+        senderName,
+        originalStem,
+      });
+      enqueueRawMaterialArchiveGithubSync(rawMaterialArchivePromise, audioDate, senderName, originalStem);
+      await replyText(
+        message.message_id,
+        '亲爱的，逐字稿已生成，但我暂时无法稳定判断这是“服务客户录音”还是“晚总结录音”。请引用这条消息发送“按服务录音处理”或“按晚总结处理”，我会按您指定的类型重新分析。',
+        sender
+      );
+      return;
+    }
+    analysisProfile = analysisProfileForType(recordingType);
+  }
+
+  const rawMaterialArchivePromise = createRawMaterialArchivePromise({
     audioPath,
     transcriptPath,
     audioDate,
     senderName,
     originalStem,
-    { sync: false }
-  )
-    .then((result) => {
-      if (result?.targetDir) {
-        console.log(`逐字稿已复制到 GitHub 工程目录：${result.targetDir}`);
-      }
-      return result;
-    })
-    .catch((error) => {
-      console.error('复制逐字稿到 GitHub 工程目录失败：', error);
-      return { error };
-    });
+  });
 
   let analysisResult = null;
   let analysisError = null;
@@ -5262,13 +8339,21 @@ async function processCompletedTranscription({
       senderName,
       originalStem,
       message.message_id,
-      { sync: false, archive: false, taskContext }
+      {
+        sync: false,
+        archive: false,
+        taskContext,
+        analysisProfile,
+        beauticianName,
+        customerName,
+        titleDate: reportTitleDate,
+      }
     );
     throwIfProcessingTaskExpired(taskContext, 'service_analysis');
   } catch (error) {
     if (isProcessingTaskTimeoutError(error)) throw error;
     analysisError = error;
-    console.error('生成美容师服务分析报告失败：', error);
+    console.error(`生成${analysisProfile.materialLabel}失败：`, error);
   }
 
   if (analysisError) {
@@ -5279,7 +8364,8 @@ async function processCompletedTranscription({
 
   if (!analysisResult) {
     throwIfProcessingTaskExpired(taskContext, 'reply_no_analysis');
-    await replyText(message.message_id, '亲爱的，逐字稿已生成，但美容师服务分析功能暂未启用。', sender);
+    enqueueRawMaterialArchiveGithubSync(rawMaterialArchivePromise, audioDate, senderName, originalStem);
+    await replyText(message.message_id, '亲爱的，逐字稿已生成，但分析处理功能暂未启用。', sender);
     return;
   }
 
@@ -5290,10 +8376,10 @@ async function processCompletedTranscription({
     await replyImage(message.message_id, analysisResult.screenshotPath);
   } catch (error) {
     if (isProcessingTaskTimeoutError(error)) throw error;
-    console.error('发送美容师服务分析报告截图失败：', error);
-    await replyText(message.message_id, '服务分析截图生成成功，但发送到飞书失败，我已在本地日志里记录错误。', sender);
+    console.error(`发送${analysisProfile.materialLabel}截图失败：`, error);
+    await replyText(message.message_id, '分析报告截图生成成功，但发送到飞书失败，我已在本地日志里记录错误。', sender);
   }
-  console.log('美容师服务分析报告已优先发送到飞书群，GitHub 归档转入后台。');
+  console.log(`${analysisProfile.materialLabel}已优先发送到飞书群，GitHub 归档转入后台。`);
 
   void enqueueGithubSync('GitHub 归档', async () => {
     const rawMaterialArchive = await rawMaterialArchivePromise;
@@ -5309,11 +8395,12 @@ async function processCompletedTranscription({
       analysisArchive = await archiveServiceAnalysisArtifacts(
         analysisResult.htmlPath,
         analysisResult.screenshotPath,
-        audioDate
+        audioDate,
+        analysisProfile
       );
-      console.log(`美容师服务分析报告已复制到 GitHub experiments：${analysisArchive.targetDir}`);
+      console.log(`${analysisProfile.materialLabel}已复制到 GitHub experiments：${analysisArchive.targetDir}`);
     } catch (error) {
-      console.error('复制美容师服务分析报告到 GitHub experiments 失败：', error);
+      console.error(`复制${analysisProfile.materialLabel}到 GitHub experiments 失败：`, error);
     }
 
     let profileUpdatePaths = [];
@@ -5324,7 +8411,10 @@ async function processCompletedTranscription({
         date: audioDate,
         senderName,
         originalStem,
+        beauticianName,
+        customerName,
         messageId: message.message_id,
+        analysisTypeLabel: analysisProfile.label,
       });
       profileUpdatePaths = profileUpdate?.updatedPaths || [];
       if (profileUpdatePaths.length) {
@@ -5333,7 +8423,24 @@ async function processCompletedTranscription({
         console.log('本次画像更新无新增文件变更。');
       }
     } catch (error) {
-      console.error('自动更新美容师/客户画像失败：', error);
+      console.error('自动更新美容师画像失败：', error);
+    }
+
+    let customerProfileV3Paths = [];
+    try {
+      const customerProfileV3 = await updateAndPublishCustomerProfileV3({
+        transcriptPath,
+        date: audioDate,
+        beauticianName,
+        customerName,
+        messageId: message.message_id,
+      });
+      customerProfileV3Paths = customerProfileV3?.updatedPaths || [];
+      if (customerProfileV3Paths.length) {
+        console.log(`本次客户 v3 画像文件：${customerProfileV3Paths.map(bl71RelativePath).join('，')}`);
+      }
+    } catch (error) {
+      console.error('自动生成并发布客户 v3 画像失败：', error);
     }
 
     const githubArtifactPaths = [
@@ -5341,6 +8448,7 @@ async function processCompletedTranscription({
       analysisArchive?.copiedHtmlPath,
       analysisArchive?.copiedScreenshotPath,
       ...profileUpdatePaths,
+      ...customerProfileV3Paths,
     ].filter(Boolean);
     if (!githubArtifactPaths.length) {
       console.error('GitHub 后台归档没有可提交文件，跳过本次推送。');
@@ -5354,9 +8462,9 @@ async function processCompletedTranscription({
       originalStem
     );
     if (gitResult.pushed) {
-      console.log('逐字稿和美容师服务分析报告已后台上传到 GitHub。');
+      console.log(`逐字稿和${analysisProfile.materialLabel}已后台上传到 GitHub。`);
     } else if (gitResult.committed) {
-      console.log('逐字稿和美容师服务分析报告已后台提交到 GitHub 仓库本地分支。');
+      console.log(`逐字稿和${analysisProfile.materialLabel}已后台提交到 GitHub 仓库本地分支。`);
     } else {
       console.log(`GitHub 后台归档无新增变更：${gitResult.reason || 'unknown'}`);
     }
@@ -5382,11 +8490,12 @@ async function processSenderDateBatchCommand(message, sender, command) {
       force: command.force,
       sendInitialReply: false,
       replyOnSkip: false,
+      analysisTypeOverride: command.analysisTypeOverride || '',
     });
     if (result?.skipped) {
       skipped.push({ ...item, reason: result.reason });
     } else {
-      queued.push({ ...item, taskId: result?.id });
+      queued.push({ ...item, analysisTypeOverride: command.analysisTypeOverride || '', taskId: result?.id });
     }
   }
 
@@ -5424,16 +8533,20 @@ async function processBatchProcessCommand(message, sender, command) {
       force: command.force,
       sendInitialReply: false,
       replyOnSkip: false,
+      analysisTypeOverride: command.analysisTypeOverride || '',
     });
     if (result?.skipped) {
       skipped.push({ ...item, reason: result.reason });
     } else {
-      queued.push({ ...item, taskId: result?.id });
+      queued.push({ ...item, analysisTypeOverride: command.analysisTypeOverride || '', taskId: result?.id });
     }
   }
 
   const queuedLines = queued.slice(0, 8).map((item, index) => {
-    return `${index + 1}. ${item.sender?.name || '未知'} - ${item.label}`;
+    const analysisTypeText = command.analysisTypeOverride
+      ? `（${formatAnalysisTypeLabel(command.analysisTypeOverride)}）`
+      : '';
+    return `${index + 1}. ${item.sender?.name || '未知'} - ${item.label}${analysisTypeText}`;
   });
   const moreText = queued.length > queuedLines.length ? `\n还有 ${queued.length - queuedLines.length} 条已入队。` : '';
   const sameSenderText = command.sameSenderOnly ? '（已按最近录音的发送人过滤）' : '';
@@ -5475,14 +8588,16 @@ async function processExplicitMessageIdBatchCommand(message, sender, messageIds,
   const skipped = items.filter((item) => item.skipped);
   for (const item of items.filter((candidate) => !candidate.skipped)) {
     const result = await enqueueProcessableMessage(item.message, item.sender, item.kind, {
-      force: options.force === true,
+      force: options.force === true || options.analysisOnly === true,
       sendInitialReply: false,
       replyOnSkip: false,
+      analysisTypeOverride: options.analysisTypeOverride || '',
+      analysisOnly: options.analysisOnly === true,
     });
     if (result?.skipped) {
       skipped.push({ ...item, reason: result.reason });
     } else {
-      queued.push({ ...item, taskId: result?.id });
+      queued.push({ ...item, analysisTypeOverride: options.analysisTypeOverride || '', taskId: result?.id });
     }
   }
 
@@ -5547,6 +8662,7 @@ async function processBatchSelectionCommand(message, sender, command) {
       sender: referencedMessage.sender,
       kind: referencedMessage.kind,
       label: processableMessageLabel(referencedMessage.message, referencedMessage.kind),
+      analysisTypeOverride: command.analysisTypeOverride || '',
       addedAt: new Date().toISOString(),
     };
     entries.push(nextEntry);
@@ -5569,15 +8685,17 @@ async function processBatchSelectionCommand(message, sender, command) {
     const queued = [];
     const skipped = [];
     for (const entry of entries) {
+      const appliedAnalysisTypeOverride = entry.analysisTypeOverride || command.analysisTypeOverride || '';
       const result = await enqueueProcessableMessage(entry.message, entry.sender, entry.kind, {
         force: command.force === true,
         sendInitialReply: false,
         replyOnSkip: false,
+        analysisTypeOverride: appliedAnalysisTypeOverride,
       });
       if (result?.skipped) {
         skipped.push({ ...entry, reason: result.reason });
       } else {
-        queued.push({ ...entry, taskId: result?.id });
+        queued.push({ ...entry, analysisTypeOverride: appliedAnalysisTypeOverride, taskId: result?.id });
       }
     }
 
@@ -5602,14 +8720,19 @@ async function processBatchSelectionCommand(message, sender, command) {
 }
 
 async function processTextMessage(message, sender) {
-  const content = parseJson(message.content);
+  const content = messageContentOf(message);
   const rawText = String(content.text || '').trim();
   const text = rawText.toLowerCase();
+  const mentionsAiCoach = messageMentionsAiCoach(message, rawText);
+  const analysisTypeOverride = parseManualAnalysisTypeOverride(rawText);
+  const analysisOnly = isAnalysisOnlyProcessCommand(rawText);
 
   const explicitMessageIds = extractExplicitMessageIds(text);
   if (explicitMessageIds.length && isManualProcessCommand(text)) {
     await processExplicitMessageIdBatchCommand(message, sender, explicitMessageIds, {
-      force: isForceProcessCommand(text),
+      force: isForceProcessCommand(text) || analysisOnly,
+      analysisOnly,
+      analysisTypeOverride,
     });
     return;
   }
@@ -5640,14 +8763,14 @@ async function processTextMessage(message, sender) {
     return;
   }
 
-  const xiaomianAoCommand = parseXiaomianAoCommand(rawText);
+  const xiaomianAoCommand = mentionsAiCoach ? parseXiaomianAoCommand(rawText) : null;
   if (xiaomianAoCommand) {
     await processXiaomianAoCommand(message, sender, xiaomianAoCommand);
     return;
   }
 
   if (isManualProcessCommand(text)) {
-    const force = isForceProcessCommand(text);
+    const force = isForceProcessCommand(text) || analysisOnly;
     const referencedMessage = await getReferencedProcessableMessage(message);
     if (referencedMessage) {
       console.log(
@@ -5657,7 +8780,7 @@ async function processTextMessage(message, sender) {
         referencedMessage.message,
         referencedMessage.sender,
         referencedMessage.kind,
-        { force }
+        { force, analysisTypeOverride, analysisOnly }
       );
       return;
     }
@@ -5678,7 +8801,7 @@ async function processTextMessage(message, sender) {
 
   await replyText(
     message.message_id,
-    '我在线。把录音、飞书妙记或文字记录发到这个会话里，或引用一条录音/妙记/文字记录并发送“处理”，我会生成逐字稿、产出美容师服务分析报告，并归档到 GitHub。也可以发送“批量处理最近5条录音”；如果想指定几条，逐条引用录音发送“加入批量”，选完发送“开始处理清单”。需要小棉袄时，可以说“帮我写一份徐姐的小棉袄”。',
+    '我在线。把录音、飞书妙记或文字记录发到这个会话里，或引用一条录音/妙记/文字记录并发送“处理”，我会生成逐字稿、自动判断服务客户录音或晚总结录音，并归档到 GitHub。也可以发送“批量处理最近5条录音”；如果想指定几条，逐条引用录音发送“加入批量”，选完发送“开始处理清单”。需要小棉袄时，请 @AI Coach 发送“帮我写一份徐姐的小棉袄”。',
     sender
   );
 }
@@ -5690,13 +8813,14 @@ async function processMessage(data) {
     return;
   }
 
+  rememberChatForAutoCatchup(message);
   const sender = await resolveSenderName(getSender(data), message);
 
   if (seenMessageIds.has(message.message_id)) return;
   seenMessageIds.add(message.message_id);
 
   try {
-    if (message.message_type === 'text') {
+    if (messageTypeOf(message) === 'text') {
       await processTextMessage(message, sender);
       return;
     }
@@ -5707,9 +8831,14 @@ async function processMessage(data) {
       return;
     }
 
+    if (getAppointmentImageAttachment(message)) {
+      const handled = await processAppointmentSheetMessage(message, sender);
+      if (handled) return;
+    }
+
     if (!getAttachment(message)) {
       console.log(
-        `收到暂不处理消息：${message.message_id}，类型=${message.message_type || 'unknown'}，content=${String(message.content || '').slice(0, 500)}`
+        `收到暂不处理消息：${message.message_id}，类型=${messageTypeOf(message) || 'unknown'}，content=${rawMessageContentOf(message).slice(0, 500)}`
       );
       return;
     }
@@ -5746,13 +8875,17 @@ console.log(`进程 PID：${process.pid}`);
 console.log(`配置目录：${rootDir}`);
 console.log(`发送人别名数量：${senderNameAliases.size}`);
 console.log(`转写后端：${TRANSCRIBE_PROVIDER}`);
-console.log(`服务分析：${serviceAnalysisEnabled() ? serviceAnalysisProvider() : '未启用'}`);
+console.log(`录音分析：${serviceAnalysisEnabled() ? serviceAnalysisProvider() : '未启用'}`);
+console.log(`录音类型识别：${recordingTypeDetectionEnabled() ? '启用' : '未启用'}`);
 console.log(`画像自动更新：${profileUpdateEnabled() ? '启用' : '未启用'}`);
-console.log(`小棉袄按客户生成：${xiaomianAoEnabled() ? '启用' : '未启用'}`);
+console.log(`小棉袄按客户生成：${xiaomianAoEnabled() ? '启用，仅 @AI Coach 触发' : '未启用'}`);
+console.log(`预约表客情提醒：${appointmentReminderEnabled() ? '启用，图片自动识别' : '未启用'}`);
 console.log(`录音处理队列并发数：${processingConcurrency}`);
 console.log(`单条录音处理超时：${processingTaskTimeoutMs ? formatDurationMs(processingTaskTimeoutMs) : '关闭'}`);
 console.log(`录音处理队列状态文件：${processingQueueStatePath}`);
+console.log(`已处理消息账本：${processingCompletedHistoryEnabled() ? processedMessagesStatePath : '未启用'}`);
 console.log(`批量处理清单状态文件：${batchSelectionStatePath}`);
+console.log(`录音自动补漏扫描：${processingAutoCatchupEnabled() ? `${formatDurationMs(processingAutoCatchupIntervalMs)} 一次` : '未启用'}`);
 console.log(`Git 命令超时：${gitCommandTimeoutMs ? formatDurationMs(gitCommandTimeoutMs) : '关闭'}`);
 if (serviceAnalysisEnabled() && serviceAnalysisProvider() === 'codex') {
   console.log(`Codex 分析模型：${CODEX_MODEL || '默认'} / effort=${CODEX_REASONING_EFFORT || '默认'}`);
@@ -5769,8 +8902,11 @@ if (isFeishuMinutesProvider()) {
 console.log(`GitHub 归档：${rawMaterialSyncEnabled() ? RAW_MATERIAL_REPO_DIR : '未启用'}`);
 console.log('提示：在飞书里发送“测试”或“ping”可以检查机器人是否在线。');
 
+await restoreProcessedMessageHistory();
 await restoreProcessingQueue();
 await restoreBatchSelections();
+await restoreKnownChats();
 startPublicFileServerIfNeeded();
+startProcessingAutoCatchup();
 wsClient.start({ eventDispatcher });
 scheduleProcessingQueue();

@@ -1,6 +1,6 @@
 # Feishu AI Coach
 
-本地飞书机器人：接收飞书群里的录音/音频文件，下载资源，上传到飞书妙记生成逐字稿；也可以直接接收群里分享的飞书妙记录音卡片、妙记文字记录文档，读取已有逐字稿。随后调用 Codex 生成美容师服务分析 HTML，截图回复到原消息并 @ 发送录音/妙记/文字记录的成员，最后把逐字稿和分析报告归档到 GitHub。
+本地飞书机器人：接收飞书群里的录音/音频文件，下载资源，上传到飞书妙记生成逐字稿；也可以直接接收群里分享的飞书妙记录音卡片、妙记文字记录文档，读取已有逐字稿。随后自动识别录音类型，调用 Codex 生成美容师服务分析或当日复盘总结 HTML，截图回复到原消息并 @ 发送录音/妙记/文字记录的成员，最后把逐字稿和分析报告归档到 GitHub。群里发送每日预约表图片时，机器人也会识别预约客户并生成客情提醒截图，分别 @ 对应美容师。
 
 ## 本地启动
 
@@ -12,6 +12,8 @@ npm start
 ```
 
 机器人启动后会建立飞书长连接。可以在飞书里给机器人发送 `测试` 或 `ping`，验证事件是否已经打通。
+
+群里直接发送录音/音频文件、飞书妙记录音卡片、妙记文字记录文档、预约表图片时，机器人会自动处理，不需要 @ AI Coach。`@AI Coach` 只用于手动指令和小棉袄生成。
 
 如果希望 terminal 实时显示日志，同时继续写入 `logs/feishu-ai-coach.log`，使用：
 
@@ -30,7 +32,20 @@ npm run console:attach
 
 ## 手动补处理
 
-如果某条录音或飞书妙记当时没有自动处理，管理员可以在飞书群里引用/回复那条消息，并发送 `处理`、`补处理`、`重新处理`、`分析一下` 或 `转写`。机器人会读取被引用的原消息，按完整流程重新生成逐字稿和美容师服务分析，并 @ 原发送人。
+如果某条录音或飞书妙记当时没有自动处理，管理员可以在飞书群里引用/回复那条消息，并发送 `处理`、`补处理`、`重新处理`、`分析一下` 或 `转写`。机器人会读取被引用的原消息，按完整流程重新生成逐字稿和分析报告，并 @ 原发送人。
+
+如果飞书妙记已经完成、只想重新生成总结分析，可以引用原录音发送 `重新分析` 或 `重新总结`。机器人会复用本地已保存的逐字稿，不重新下载录音，也不会再次上传飞书妙记。
+
+机器人也有自动补漏扫描：长连接短暂断开或网络抖动时，如果某条录音事件没有实时到达，机器人会定时扫描已知群聊里新出现的录音/妙记/文字记录，并自动加入处理队列。
+
+如果想手动指定录音类型，可以在指令里加一句：
+
+```text
+按服务录音处理
+按晚总结处理
+```
+
+同样适用于批量处理，例如 `批量处理妃妃 7月25日录音，按晚总结处理`，或 `开始处理清单，按服务录音处理`。
 
 ## 飞书应用配置
 
@@ -94,7 +109,7 @@ npm run auth:feishu-minutes
 - 如果群里直接发送飞书妙记录音卡片或妙记链接，机器人会跳过音频下载/上传，直接读取该妙记的逐字稿
 - 如果群里直接发送妙记导出的“文字记录”飞书文档，机器人会读取文档纯文本，保存为本地逐字稿，然后直接进入 AI 分析和 GitHub 归档
 - 按当前模板生成 `.txt` 文件，只同步到 GitHub `raw_material`，不再回发群消息
-- 使用 Codex 生成美容师服务分析 HTML，截图后回复飞书群
+- 自动识别录音类型，并使用 Codex 生成美容师服务分析 HTML 或当日复盘总结 HTML，截图后回复飞书群
 - 把 HTML 和截图同步到 GitHub `experiments`
 
 `FEISHU_MINUTES_DRIVE_FOLDER_TOKEN` 为空时，录音会上传到授权用户的云空间根目录。如果想单独建一个“AI Coach 录音”文件夹，可以把这个文件夹 URL 里的 folder token 填进来。
@@ -111,9 +126,9 @@ npm run refresh:feishu-cookie
 
 `npm start` 也会在启动机器人前自动尝试刷新一次。若 Chrome 登录态已过期，需要先在 Chrome 重新登录飞书妙记。
 
-## 美容师服务分析配置
+## 录音分析配置
 
-逐字稿生成后，机器人会读取 `prompts/美容师服务分析_prompt.md`，默认调用本机 Codex CLI 生成 HTML 报告，再用 Chrome 截图后回复飞书群。报告回复后，机器人会在后台继续根据逐字稿和报告更新 `knowledge_base/美容师画像/`、`knowledge_base/客户画像/` 下的一人一档画像。WorkBuddy 仍保留为可回退方案。
+服务资料生成后，机器人会先识别类型：客户服务使用 `prompts/美容师服务分析_prompt.md`，晚总结使用 `prompts/当日复盘总结_prompt.md`。默认调用本机 Codex CLI 生成 HTML 报告，再用 Chrome 截图后回复飞书群。报告回复后，美容师档案继续按既有流程更新；已识别客户则会直接使用 `prompts/从服务录音提取客户画像prompt_v3.md`，结合其已有档案和本次服务资料生成 v3 客户画像、HTML 页面并发布到客户画像网页。WorkBuddy 仍保留为可回退方案。
 
 ```env
 BL71_REPO_DIR=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty
@@ -122,16 +137,40 @@ SERVICE_ANALYSIS_PROVIDER=codex
 SERVICE_ANALYSIS_PROMPT_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/prompts/美容师服务分析_prompt.md
 SERVICE_ANALYSIS_EXPERIMENTS_DIR=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/experiments
 SERVICE_ANALYSIS_DAILY_DIR_SUFFIX=美容师服务分析
+SERVICE_ANALYSIS_REPORT_FILE_SUFFIX=美容师服务分析报告
+DAILY_REVIEW_PROMPT_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/prompts/当日复盘总结_prompt.md
+DAILY_REVIEW_DAILY_DIR_SUFFIX=当日复盘总结
+DAILY_REVIEW_REPORT_FILE_SUFFIX=当日复盘总结报告
+RECORDING_TYPE_DETECTION_ENABLED=true
+RECORDING_TYPE_PROMPT_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/prompts/录音类型识别_prompt.md
+RECORDING_TYPE_TIMEOUT_MS=180000
+RECORDING_TYPE_MAX_TRANSCRIPT_CHARS=24000
+RECORDING_TYPE_RULE_CONFIDENCE_THRESHOLD=0.88
+RECORDING_TYPE_AI_CONFIDENCE_THRESHOLD=0.75
 PROFILE_UPDATE_ENABLED=true
 PROFILE_UPDATE_PROMPT_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/prompts/美容师画像和客户画像更新_prompt.md
 PROFILE_UPDATE_TIMEOUT_MS=900000
 PROFILE_UPDATE_MAX_CONTEXT_CHARS=120000
+CUSTOMER_PROFILE_V3_ENABLED=true
+CUSTOMER_PROFILE_V3_PIPELINE_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/scripts/customer-profile-v3-pipeline.mjs
+CUSTOMER_PROFILE_V3_DEPLOY_ENABLED=true
+CUSTOMER_PROFILE_V3_TIMEOUT_MS=1800000
 XIAOMIAN_AO_ENABLED=true
 XIAOMIAN_AO_PROMPT_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/prompts/小棉袄_标准_prompt.md
 XIAOMIAN_AO_OUTPUTS_DIR=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/outputs/a_小棉袄
 XIAOMIAN_AO_TIMEOUT_MS=600000
 XIAOMIAN_AO_MAX_CONTEXT_CHARS=100000
 XIAOMIAN_AO_SEARCH_FILE_LIMIT=20
+APPOINTMENT_REMINDER_ENABLED=true
+APPOINTMENT_REMINDER_PROMPT_PATH=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/BL71_AI4Beauty/prompts/客情提醒_prompt.md
+APPOINTMENT_REMINDER_DAILY_DIR_SUFFIX=客情提醒
+APPOINTMENT_REMINDER_TIMEOUT_MS=600000
+APPOINTMENT_REMINDER_MAX_CONTEXT_CHARS=60000
+APPOINTMENT_REMINDER_SEARCH_FILE_LIMIT=6
+APPOINTMENT_REMINDER_IMAGE_OCR_REASONING_EFFORT=medium
+APPOINTMENT_REMINDER_HTML_REASONING_EFFORT=high
+APPOINTMENT_REMINDER_TEST_CHAT_IDS=
+FEISHU_AI_COACH_LOG_FILE=/Users/qin.yu/Documents/mine/myGithub/BL71AIBeauty/FeishuAICoach/logs/feishu-ai-coach.log
 CODEX_CLI_PATH=/opt/homebrew/bin/codex
 CODEX_MODEL=gpt-5.5
 CODEX_REASONING_EFFORT=xhigh
@@ -150,10 +189,11 @@ EXPERIMENTS_GIT_PULL_REBASE=true
 EXPERIMENTS_GIT_PUSH=true
 ```
 
-分析报告每日目录格式为 `<yyyyMMdd>美容师服务分析`，例如：
+分析报告每日目录会按类型区分：
 
 ```text
 experiments/20260726美容师服务分析/
+experiments/20260726当日复盘总结/
 ```
 
 飞书图片上传限制为 10MB，机器人会优先用较高宽度和质量截图；如果截图超过限制，会自动降低宽度和 JPEG 质量。
@@ -162,6 +202,33 @@ experiments/20260726美容师服务分析/
 
 如果要临时切回 WorkBuddy，可以配置 `SERVICE_ANALYSIS_PROVIDER=workbuddy`，再通过 `WORKBUDDY_MODEL` 指定模型。当前已验证 Kimi-K3 对应的 CLI 模型 ID 是 `kimi-k3`。
 
+## 预约表客情提醒
+
+群里发送每日预约表照片时，机器人会尝试识别表头美容师、预约客户和到店时间，并根据 `prompts/客情提醒_prompt.md` 生成简短 HTML 截图发回群里。
+
+当前美容师简称会自动归一：
+
+- `琴`、常见 OCR 误读 `零` => `淑琴`
+- `可` => `可可`
+- `妃`、常见 OCR 误读 `菲`、`姣` => `妃妃`
+- `靓`、`靓靓`、`靚靚` => `陈靓靓`
+
+机器人会按美容师分别生成客情提醒图，并尽量从 `.env` 的 `FEISHU_SENDER_NAME_ALIASES` 或本地日志里反查飞书 `open_id` 来 @ 对应美容师。识别不确定的表头会在图中标注“待确认”，不会硬猜美容师。生成的 HTML 和截图会归档到：
+
+```text
+experiments/20260805客情提醒/
+```
+
+如果预约客户已有 `knowledge_base/客户画像/`，提醒会结合客户画像和相关历史材料给出服务注意点和推荐话术。如果没有客户画像，机器人不会编造客情，只提醒到店时间，并建议美容师做好现场状态确认、服务反馈和后续客情补充。
+
+如果要先在测试群验证，可以把测试群的 `chat_id` 填到：
+
+```env
+APPOINTMENT_REMINDER_TEST_CHAT_IDS=oc_xxx
+```
+
+测试群命中后，机器人仍会按美容师分别生成提醒图，但每张都会统一 @ 发预约表图片的人，不会打扰真实美容师。多个测试群用英文逗号分隔。
+
 ## 小棉袄按客户生成
 
 群里可以直接 @ AI Coach，让它按客户名输出简短小棉袄：
@@ -169,7 +236,10 @@ experiments/20260726美容师服务分析/
 ```text
 @AI Coach 帮我写一份徐姐的小棉袄
 @AI Coach 给黄姐写小棉袄
+@AI Coach 帮我写一份徐姐的小棉袄，她最近睡眠不好，孩子考试压力也大，想让她感觉被惦记一下
 ```
+
+小棉袄必须 @ AI Coach 才会触发；普通聊天里只出现“小棉袄”关键词不会触发生成。请求里如果顺手写了客户最近发生的事、情绪状态、身体需求或希望关心的点，机器人会把这段补充作为最高优先级参考；即使 GitHub 知识库里暂时没有该客户画像，也可以基于这段补充先生成。
 
 机器人会综合：
 
@@ -178,7 +248,7 @@ experiments/20260726美容师服务分析/
 - `experiments/` 里的相关美容师服务分析报告
 - `knowledge_base/美容师画像/` 里与触发人名称匹配的美容师画像
 
-生成结果会直接回复飞书群，并归档到 `outputs/a_小棉袄/<yyyyMMdd>小棉袄/`，随后后台提交、推送到 GitHub。若没有找到该客户的画像或相关材料，机器人会提示先处理包含该客户的录音或补充客户画像。
+生成结果会直接回复飞书群，并归档到 `outputs/a_小棉袄/<yyyyMMdd>小棉袄/`，随后后台提交、推送到 GitHub。若没有找到该客户的画像或相关材料，且请求里也没有足够客户近况，机器人会提示补充一段客户情况后再生成。
 
 ## 豆包语音妙记配置（可选兜底）
 
@@ -289,16 +359,30 @@ FEISHU_SENDER_NAME_ALIASES=用户900016=陈靓靓,用户317927=淑琴,用户6825
 PROCESSING_CONCURRENCY=1
 PROCESSING_RECENT_AUDIO_FALLBACK=true
 PROCESSING_DEDUP_COMPLETED_WINDOW_MS=21600000
+PROCESSING_COMPLETED_HISTORY_ENABLED=true
+PROCESSING_COMPLETED_HISTORY_MAX_ITEMS=5000
 PROCESSING_TASK_TIMEOUT_MS=2700000
+PROCESSING_AUTO_CATCHUP_ENABLED=true
+PROCESSING_AUTO_CATCHUP_INTERVAL_MS=60000
+PROCESSING_AUTO_CATCHUP_MAX_PER_CHAT=20
+PROCESSING_AUTO_CATCHUP_STARTUP_LOOKBACK_MS=0
 BATCH_SELECTION_MAX_ITEMS=20
 BATCH_SELECTION_EXPIRES_MS=86400000
 ```
 
 如果希望并行处理，可以把它调成 `2` 或更高后重启机器人；并发越高，对电脑、飞书妙记上传和 Codex 分析的压力也越大。
 
-`PROCESSING_TASK_TIMEOUT_MS` 是单条录音的总处理时限，默认 `2700000` 毫秒，也就是 45 分钟。无论卡在下载、上传、妙记轮询、报告分析、截图还是发送结果，只要超过这个时限，机器人会跳过当前录音并继续队列里的下一条；如果要重跑，引用原录音发送“重新处理”。
+`PROCESSING_TASK_TIMEOUT_MS` 是单条录音的总处理时限，默认 `2700000` 毫秒，也就是 45 分钟。无论卡在下载、上传、妙记轮询、报告分析、截图还是发送结果，只要超过这个时限，机器人会跳过当前录音并继续队列里的下一条；如果要完整重跑，引用原录音发送“重新处理”；如果妙记已有结果，只需发送“重新分析”。
 
-队列会写入本地 `data/processing-queue.json`，机器人重启后会恢复未完成任务。同一条录音正在排队、正在处理，或刚处理完成时，机器人会自动跳过重复入队；如果确实要重跑，引用原消息发送“重新处理”或“重跑”。
+队列会写入本地 `data/processing-queue.json`，机器人重启后会恢复未完成任务。已完成的消息会写入 `data/processed-messages.json`，并且启动时会从 `transcripts/om_...` 里的已生成报告反推补录，所以同一条录音已经处理完成后不会因为重启或自动补漏扫描再次入队；如果确实要完整重跑，引用原消息发送“重新处理”或“重跑”，只重跑总结则发送“重新分析”或“重新总结”。
+
+如果录音文件名采用 `美容师名_客户名-日期`、`美容师名_客户名-其他描述-日期`，或 `美容师名-客户名-日期` 形式，例如 `妃妃_徐姐-20260730.m4a`、`靓靓-李晶-26.7.30.m4a`，机器人会优先从文件名识别美容师和客户名。识别成功后，服务客户录音的逐字稿、分析报告和截图都会统一命名为 `yyyy-MM-dd-HH-mm-ss-美容师名-客户名-原录音标识-产物类型`；小棉袄归档也会包含美容师名和客户名。识别不出来时使用 `美容师未识别` 或 `客户未识别` 占位，不再只使用 `用户900016` 或 `新录音`。
+
+报告 HTML 的 `<title>` 和页面主标题会统一为类似：
+
+```text
+美容师服务分析报告｜美容师：妃妃｜客户：徐姐｜日期：2026年7月30日
+```
 
 `PROCESSING_RECENT_AUDIO_FALLBACK=true` 只用于没有明确引用 ID 的手动处理消息；如果已经引用到某条消息，但那条消息不是录音/飞书妙记/文字记录，机器人会直接提示“引用的不是可处理消息”，不会再自动猜最近一条录音，避免批量处理时误处理同一条录音。
 
@@ -402,3 +486,7 @@ EXPERIMENTS_GIT_PUSH=false
 ```
 
 GitHub 后台归档中的单个 `git` 命令默认 5 分钟超时，由 `GIT_COMMAND_TIMEOUT_MS=300000` 控制，避免网络卡住时长期阻塞后续归档。
+
+## 云端监控告警
+
+新增独立告警入口 `src/alert-server.js`，复用飞书应用发送告警及恢复通知，保留原录音机器人的代码与本机运行方式。测试网站、部署脚本、安全边界与运维说明见 [告警部署说明](docs/alerts-deployment.md)。

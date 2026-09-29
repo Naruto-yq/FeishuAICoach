@@ -4,11 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "alerts:start": "node src/alert-server.js",
+    "alerts:test": "node --test tests/alerts*.test.js",
+    "alerts:deploy": "bash scripts/deploy-alerts.sh",
     "auth:feishu-minutes": "node scripts/feishu-minutes-auth.js",
     "configure:feishu": "node scripts/configure-feishu-app.js",
     "refresh:feishu-cookie": "node scripts/refresh-feishu-minutes-cookie.js",
     "start": "node scripts/refresh-feishu-minutes-cookie.js --optional && node src/index.js",
     "start:console": "bash scripts/start-with-logs.sh",
+    "restart": "bash scripts/restart-bot.sh",
     "logs:tail": "tail -f logs/feishu-ai-coach.log",
     "console:attach": "screen -r feishu-ai-coach",
     "check": "node --check src/index.js"

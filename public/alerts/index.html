@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>飞书告警测试 · BL71 Beauty</title><link rel="stylesheet" href="/beauty/admin/alert-test/assets/styles.css"><script defer src="/beauty/admin/alert-test/assets/app.js"></script></head>
+<body>
+<header><a class="brand" href="/beauty/admin/home"><b>B</b> BL71 Beauty <span>运维工作台</span></a><a href="/beauty/admin/monitor">返回监控看板 ↗</a></header>
+<main><div class="eyebrow">NOTIFICATIONS / FEISHU</div><h1>让每一次异常，都有回音。</h1><p class="intro">在这里验证飞书告警通道，查看通知是否真正送达。</p>
+<div id="auth" role="status">正在验证管理员身份…</div>
+<section id="workspace" hidden>
+<div class="columns"><article class="card"><div class="card-heading"><span class="badge">发送测试</span><span id="channel">检查中</span></div><h2>发送一条测试告警</h2><p>只会向指定告警群发送一条带有「测试告警」标记的消息，不会修改业务数据或监控指标。</p><dl><dt>接收群会话</dt><dd>oc_b5ce2e9ba0a2d20cbdd2b7e4183f74e1</dd><dt>发送身份</dt><dd>现有飞书机器人</dd></dl><button id="send" class="primary" disabled>发送测试告警 ↗</button><p id="feedback" class="feedback" role="status" aria-live="polite"></p></article>
+<aside class="card preview"><div class="eyebrow">消息预览</div><h3>【测试告警 · BL71 Beauty】</h3><p>这是一条管理员主动发送的通道测试消息，<br>不代表线上业务发生异常。</p><div class="preview-line"></div><p>测试时间：发送时自动填写<br>通知编号：系统自动生成<br>监控看板：juanjuanshare.vip</p><small>真实告警会附带指标、成功率、样本数与触发原因；恢复后会自动发送恢复通知。</small></aside></div>
+<section class="card history"><div class="history-heading"><div><h2>最近通知</h2><p>最近 30 条 · 每 5 秒刷新 · 以飞书发送回执确认成功</p></div><button id="refresh">刷新</button></div><div class="table-scroll"><table><thead><tr><th>通知</th><th>创建时间</th><th>状态</th><th>尝试次数</th><th>发送详情</th></tr></thead><tbody id="history"><tr><td colspan="5">正在加载…</td></tr></tbody></table></div><p id="history-error" role="status"></p></section>
+</section><footer>通知仅包含运行指标，不包含客户资料、逐字稿或凭据。发送失败会自动重试，超过重试上限后可在此查看失败状态。</footer></main>
+</body></html>

@@ -1,0 +1,17 @@
+(() => {
+ 'use strict';
+ const $=id=>document.getElementById(id), token=localStorage.getItem('bl71-beauty-admin-token');
+ const names={test:'测试告警',firing:'异常告警',recovered:'恢复通知'},states={pending:'等待发送',delivering:'发送中',sent:'已发送',failed:'发送失败'};
+ let requestID=sessionStorage.getItem('bl71-alert-test-request')||'', activeID=Number(sessionStorage.getItem('bl71-alert-test-id')||0), timer, authorized=false, loading=false;
+ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const date=n=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'—';
+ async function api(path,body={}){const current=localStorage.getItem('bl71-beauty-admin-token');if(!current){authorized=false;clearInterval(timer);$('send').disabled=true;throw Error('登录已退出，请重新登录')}const r=await fetch('/api/beauty/v1'+path,{method:'POST',headers:{'content-type':'application/json',Authorization:'Bearer '+current,'X-Beauty-Client':'admin-portal'},body:JSON.stringify(body),signal:AbortSignal.timeout(12000)});const b=await r.json();if(!r.ok||!b.ok){if(r.status===401||r.status===403){authorized=false;clearInterval(timer);$('send').disabled=true}throw Error(b.error?.message||'请求失败，请稍后刷新')}return b.data}
+ function login(){ $('auth').innerHTML='请先使用管理员账号<a href="/beauty/admin/login">登录后台</a>，再返回本页测试。'; }
+ async function refresh(){if(!authorized||loading)return;loading=true;try{const b=await api('/admin/monitor/notifications/status');$('channel').textContent=b.configured?'通知通道已配置':'通知通道未配置';$('send').disabled=!b.configured||Boolean(activeID);$('history-error').textContent='';$('history').innerHTML=b.items.map(n=>`<tr><td>${esc(names[n.kind]||n.kind)} #${n.id}</td><td>${date(n.createdAt)}</td><td><span class="state ${esc(n.status)}">${esc(states[n.status]||n.status)}</span></td><td>${n.attempts}</td><td>${n.status==='sent'?'飞书已返回发送回执 · '+date(n.sentAt):esc(n.errorCode||'—')}</td></tr>`).join('')||'<tr><td colspan="5">暂无通知。可以发送第一条测试消息。</td></tr>';
+ const current=b.items.find(n=>n.id===activeID);if(current){$('feedback').textContent=current.status==='sent'?'测试消息已发送，请到飞书告警群查看。':current.status==='failed'?'发送失败：'+current.errorCode+'。请检查机器人权限或联系管理员。':'通知 #'+current.id+' 正在'+(current.status==='pending'?'等待发送或重试':'发送')+'…';if(['sent','failed'].includes(current.status)){activeID=0;requestID='';sessionStorage.removeItem('bl71-alert-test-id');sessionStorage.removeItem('bl71-alert-test-request');$('send').textContent='再发送一条测试告警 ↗';$('send').disabled=false}}
+ }catch(e){$('history-error').textContent=e.message;if(!authorized)login()}finally{loading=false}}
+ $('send').onclick=async()=>{if(!authorized||activeID)return;$('send').disabled=true;if(!requestID){requestID=crypto.randomUUID();sessionStorage.setItem('bl71-alert-test-request',requestID)}$('feedback').textContent='正在提交测试通知…';try{const b=await api('/admin/monitor/notifications/test',{requestId:requestID});activeID=b.id;sessionStorage.setItem('bl71-alert-test-id',String(activeID));$('feedback').textContent='通知已进入发送队列，请稍候…';await refresh()}catch(e){$('feedback').textContent=e.message+'。可再次点击安全重试，不会重复入队。';$('send').disabled=!authorized}};
+ $('refresh').onclick=refresh;
+ if(!token){login();return}
+ api('/auth/session').then(b=>{if(!['admin','owner'].includes(b.user?.role)){ $('auth').textContent='此页面仅限管理员使用。';return}authorized=true;$('auth').hidden=true;$('workspace').hidden=false;refresh();timer=setInterval(refresh,5000)}).catch(()=>login());
+})();
